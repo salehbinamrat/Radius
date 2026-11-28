@@ -1,3 +1,4 @@
+using System.Data;
 using Npgsql;
 
 namespace RadiusManager.Api;
@@ -35,25 +36,32 @@ public static class LabAccountEndpoints
             string username = LabAccountRules.GenerateUsername();
             string password = LabAccountRules.GeneratePassword();
             await using var conn = await db.OpenConnectionAsync(ct);
-            await using var tx = await conn.BeginTransactionAsync(ct);
+            await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
             try
             {
-                // A lab voucher is allowed only when the selected active plan
-                // has NO unenforced quota / validity settings.
+                // A shared row lock prevents a concurrent plan update from
+                // installing unenforced limits before the voucher commits.
                 await using (var cmd = new NpgsqlCommand("""
-                    INSERT INTO app_lab_accounts(username, plan_id)
-                    SELECT @username, id FROM app_plans
+                    SELECT id FROM app_plans
                     WHERE id=@plan AND active=true AND quota_bytes IS NULL AND validity_days IS NULL
-                    RETURNING username
+                    FOR SHARE
                     """, conn, tx))
                 {
-                    cmd.Parameters.AddWithValue("username", username);
                     cmd.Parameters.AddWithValue("plan", input.PlanId);
                     if (await cmd.ExecuteScalarAsync(ct) is null)
                     {
                         await tx.RollbackAsync(ct);
                         return Results.BadRequest(new { error = "الباقة غير موجودة أو تتضمن رصيدا أو صلاحية لم نفعلهما بعد" });
                     }
+                }
+                await using (var cmd = new NpgsqlCommand("""
+                    INSERT INTO app_lab_accounts(username, plan_id)
+                    VALUES (@username, @plan)
+                    """, conn, tx))
+                {
+                    cmd.Parameters.AddWithValue("username", username);
+                    cmd.Parameters.AddWithValue("plan", input.PlanId);
+                    await cmd.ExecuteNonQueryAsync(ct);
                 }
                 await using (var cmd = new NpgsqlCommand("""
                     INSERT INTO radcheck(username,attribute,op,value)
