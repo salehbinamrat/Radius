@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set +x
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 if [[ ! -f .env ]]; then echo 'Run scripts/setup.sh first' >&2; exit 1; fi
@@ -6,11 +7,10 @@ set -a; source .env; set +a
 : "${RADIUS_SECRET:?}" "${ADMIN_USER:?}" "${ADMIN_PASSWORD:?}"
 API=http://127.0.0.1:8080/api
 umask 077
-LOG=$(mktemp)
+source scripts/lab-radius-pap.sh
 race_dir=$(mktemp -d)
 plan_id='' username=''
 cleanup() {
-  rm -f "$LOG"
   rm -rf -- "$race_dir"
   if [[ -n "$username" ]]; then
     docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL' >/dev/null || true
@@ -47,13 +47,9 @@ if [[ ! "$username" =~ ^lab_[a-f0-9]{12}$ || ! "$password" =~ ^[a-f0-9]{48}$ ]];
   echo 'Invalid generated lab credentials' >&2; exit 1
 fi
 
-# Avoid printing the temporary password into CI logs.
-docker compose exec -T radius radtest "$username" "$password" 127.0.0.1 0 "$RADIUS_SECRET" >"$LOG" 2>&1 || true
-if ! grep -q 'Access-Accept' "$LOG"; then
-  echo 'Valid lab voucher was not accepted by FreeRADIUS' >&2; exit 1
-fi
-if ! grep -q 'Mikrotik-Rate-Limit.*256k/1024k' "$LOG"; then
-  echo 'Plan group rate limit was not returned' >&2; exit 1
+# Require a real accepted response and the exact configured rate without packet dumps.
+if ! lab_radius_pap "$username" "$password" Access-Accept 256k/1024k; then
+  echo 'Valid lab voucher or expected rate was not accepted by FreeRADIUS' >&2; exit 1
 fi
 
 # An existing active voucher must block both kinds of unenforced limits.
@@ -77,8 +73,7 @@ SQL
 echo 'Lab plan limit edit refused and unchanged PASS'
 
 # Negative test: wrong password must not authenticate.
-docker compose exec -T radius radtest "$username" invalid_wrong_secret 127.0.0.1 0 "$RADIUS_SECRET" >"$LOG" 2>&1 || true
-if ! grep -q 'Access-Reject' "$LOG"; then
+if ! lab_radius_pap "$username" invalid_wrong_secret Access-Reject; then
   echo 'Wrong password was not rejected' >&2; exit 1
 fi
 
@@ -90,8 +85,7 @@ fi
 
 curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" -X POST   "$API/lab-accounts/$username/disable" > /dev/null
 # Disabled users cannot open a fresh session. Existing sessions are NOT disconnected.
-docker compose exec -T radius radtest "$username" "$password" 127.0.0.1 0 "$RADIUS_SECRET" >"$LOG" 2>&1 || true
-if ! grep -q 'Access-Reject' "$LOG"; then
+if ! lab_radius_pap "$username" "$password" Access-Reject; then
   echo 'Disabled voucher still authenticates' >&2; exit 1
 fi
 # With the first fixture disabled, race an otherwise-valid limit edit
