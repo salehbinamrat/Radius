@@ -138,6 +138,19 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertIn('MapLabAccountEndpoints(sessionMode)', (ROOT/'src/RadiusManager.Api/Program.cs').read_text())
         self.assertNotIn('INSERT INTO radcheck', (ROOT/'database/002_lab_accounts.sql').read_text())
 
+    def test_lab_plan_edits_serialize_with_voucher_issuance(self):
+        accounts=(ROOT/'src/RadiusManager.Api/LabAccountEndpoints.cs').read_text()
+        plans=(ROOT/'src/RadiusManager.Api/PlanEndpoints.cs').read_text()
+        smoke=(ROOT/'scripts/lab-account-smoke.sh').read_text()
+        self.assertIn('IsolationLevel.ReadCommitted',accounts)
+        self.assertIn('IsolationLevel.ReadCommitted',plans)
+        self.assertLess(accounts.index('FOR SHARE'),accounts.index('INSERT INTO app_lab_accounts'))
+        self.assertLess(plans.index('UPDATE app_plans'),plans.index('SELECT EXISTS ('))
+        self.assertLess(plans.index('SELECT EXISTS ('),plans.index('UPDATE radgroupreply'))
+        self.assertIn('plan_id=@id AND active=true',plans)
+        self.assertIn('Lab plan limit edit refused and unchanged PASS',smoke)
+        self.assertIn('Concurrent lab issuance and limit edit invariant PASS',smoke)
+
     def test_accounting_is_observational_not_a_balance_ledger(self):
         sql=(ROOT/'database/003_accounting.sql').read_text()
         api=(ROOT/'src/RadiusManager.Api/LabUsageEndpoints.cs').read_text()

@@ -59,7 +59,7 @@ public static class PlanEndpoints
             var validation = PlanRules.Validate(input);
             if (validation is not null) return Results.BadRequest(new { error = validation });
             await using var conn = await dataSource.OpenConnectionAsync(ct);
-            await using var tx = await conn.BeginTransactionAsync(ct);
+            await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
             try
             {
                 await using (var cmd = new NpgsqlCommand("UPDATE app_plans SET name=@name, upload_kbps=@up,download_kbps=@down,quota_bytes=@quota,validity_days=@days,updated_at=now() WHERE id=@id", conn, tx))
@@ -74,6 +74,23 @@ public static class PlanEndpoints
                     {
                         await tx.RollbackAsync(ct);
                         return Results.NotFound(new { error = "الباقة غير موجودة" });
+                    }
+                }
+                // UPDATE holds the plan row lock. A separate READ COMMITTED
+                // statement now sees vouchers committed by earlier issuers.
+                // Do not attach active vouchers to limits that RADIUS cannot enforce.
+                if (input.QuotaMb is not null || input.ValidityDays is not null)
+                {
+                    await using var guard = new NpgsqlCommand("""
+                        SELECT EXISTS (
+                            SELECT 1 FROM app_lab_accounts WHERE plan_id=@id AND active=true
+                        )
+                        """, conn, tx);
+                    guard.Parameters.AddWithValue("id", id);
+                    if (await guard.ExecuteScalarAsync(ct) is true)
+                    {
+                        await tx.RollbackAsync(ct);
+                        return Results.Conflict(new { error = "لا يمكن إضافة رصيد أو صلاحية غير مطبقين إلى باقة مرتبطة بكروت نشطة" });
                     }
                 }
                 await using (var cmd = new NpgsqlCommand("UPDATE radgroupreply SET value=@rate WHERE groupname=@group AND attribute='Mikrotik-Rate-Limit'",conn,tx))
