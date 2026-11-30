@@ -151,6 +151,23 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertIn('Lab plan limit edit refused and unchanged PASS',smoke)
         self.assertIn('Concurrent lab issuance and limit edit invariant PASS',smoke)
 
+    def test_usage_report_reads_account_and_aggregate_in_one_statement(self):
+        api=(ROOT/'src/RadiusManager.Api/LabUsageEndpoints.cs').read_text()
+        sql=(ROOT/'database/010_accounting_quality.sql').read_text()
+        smoke=(ROOT/'scripts/accounting-smoke.sh').read_text()
+        self.assertEqual(api.count('ExecuteReaderAsync(ct)'),1)
+        self.assertNotIn('ExecuteScalarAsync',api)
+        self.assertIn('FROM public.app_lab_accounts l',api)
+        self.assertIn('LEFT JOIN LATERAL public.app_lab_usage_snapshot(l.username) s ON true',api)
+        self.assertIn('WHERE l.username=@name',api)
+        self.assertLess(api.index('return Results.NotFound'),api.index('reader.IsDBNull(2)'))
+        self.assertIn('statusCode: 503',api)
+        self.assertIn('LANGUAGE sql STABLE',sql)
+        for marker in ('Registered laboratory account without sessions returns non-final zero snapshot PASS',
+                       'Disabled laboratory account retains historical usage snapshot PASS',
+                       'Orphaned accounting rows excluded from usage API PASS'):
+            self.assertIn(marker,smoke)
+
     def test_accounting_is_observational_not_a_balance_ledger(self):
         sql=(ROOT/'database/003_accounting.sql').read_text()
         api=(ROOT/'src/RadiusManager.Api/LabUsageEndpoints.cs').read_text()
