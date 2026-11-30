@@ -24,6 +24,13 @@ def validate_loopback_configuration(config: dict) -> int:
     for name, service in services.items():
         if not isinstance(service, dict):
             raise ValueError("Invalid Compose service record")
+        # Host, service/container namespace sharing and other explicit network
+        # modes bypass the assumptions of the loopback port-map inspection.
+        # The compatibility lab uses ordinary Compose bridge networking.
+        if "network_mode" in service:
+            raise ValueError("Explicit service network mode is forbidden in the laboratory")
+        if service.get("privileged", False) is not False:
+            raise ValueError("Privileged service is forbidden in the laboratory")
         for port in service.get("ports") or []:
             if not isinstance(port, dict) or name not in ("api", "radius"):
                 raise ValueError("Database or unexpected service publishes a host port")
