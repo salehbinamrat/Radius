@@ -17,6 +17,7 @@ base=$(($(date +%s)-900))
 [[ "$base" -gt 0 && "$base" -lt 4294966995 ]]
 sequence=0
 risks=0
+missing_replies=0
 cleanup() {
   local rc=$?
   trap - EXIT
@@ -36,13 +37,28 @@ new_session() {
   sequence=$((sequence+1))
 }
 send() {
-  local stage="$1" offset="$2" duration="$3" up="$4" down="$5"
-  {
+  local stage="$1" offset="$2" duration="$3" up="$4" down="$5" policy="${6:-strict}" result
+  printf 'Sending %s offset=%s policy=%s\n' "$stage" "$offset" "$policy"
+  result=$({
+
     printf 'User-Name = "%s"\nAcct-Session-Id = "%s"\n' "$username" "$session_id"
     printf 'NAS-IP-Address = 10.255.70.21\nNAS-Port = 9\n'
     printf 'Acct-Status-Type = %s\nEvent-Timestamp = %s\n' "$stage" "$((base+offset))"
     printf 'Acct-Session-Time = %s\nAcct-Input-Octets = %s\nAcct-Output-Octets = %s\n' "$duration" "$up" "$down"
-  } | lab_radius_accounting || { echo 'Synthetic accounting response failed' >&2; exit 1; }
+  } | if [[ "$policy" == observe ]]; then
+    lab_radius_accounting_observe
+  else
+    lab_radius_accounting && printf 'ACK\n'
+  fi) || { echo "Synthetic accounting response failed: $stage offset=$offset" >&2; exit 1; }
+  case "$result" in
+    ACK) ;;
+    NO_REPLY)
+      [[ "$policy" == observe ]] || exit 1
+      missing_replies=$((missing_replies+1))
+      printf 'NO_REPLY: %s offset=%s (adverse transport observation)\n' "$stage" "$offset"
+      ;;
+    *) echo 'Unrecognized accounting transport observation' >&2; exit 1 ;;
+  esac
 }
 snapshot() {
   local value
@@ -82,24 +98,24 @@ send Start 0 0 0 0
 send Interim-Update 120 120 1000 2000
 before=$(snapshot)
 expect_snapshot "1|1000|2000|120|$base|$((base+120))|NULL" "$before"
-send Interim-Update 60 60 100 200
+send Interim-Update 60 60 100 200 observe
 compare OLD_INTERIM "$before" "$(snapshot)"
 # A newer timestamp with falling counters is a separate risk from delayed delivery.
 send Interim-Update 180 180 1500 2500
 before=$(snapshot)
 expect_snapshot "1|1500|2500|180|$base|$((base+180))|NULL" "$before"
-send Interim-Update 240 240 10 20
+send Interim-Update 240 240 10 20 observe
 compare FALLING_COUNTERS "$before" "$(snapshot)"
 send Stop 300 300 2000 3000
 closed=$(snapshot)
 expect_snapshot "1|2000|3000|300|$base|$((base+300))|$((base+300))" "$closed"
-send Interim-Update 270 270 1600 2600
+send Interim-Update 270 270 1600 2600 observe
 compare INTERIM_AFTER_STOP "$closed" "$(snapshot)"
 before=$(snapshot)
-send Stop 300 300 2000 3000
+send Stop 300 300 2000 3000 observe
 compare DUPLICATE_STOP "$before" "$(snapshot)"
 before=$(snapshot)
-send Stop 260 260 1000 1500
+send Stop 260 260 1000 1500 observe
 compare OLD_STOP "$before" "$(snapshot)"
 
 new_session
@@ -107,7 +123,7 @@ send Stop 300 180 300 600
 closed=$(snapshot)
 expect_snapshot "1|300|600|180|$((base+120))|$((base+300))|$((base+300))" "$closed"
 echo 'STOP_WITHOUT_START: reconstructed snapshot (not certified)'
-send Start 120 0 0 0
+send Start 120 0 0 0 observe
 compare START_AFTER_STOP "$closed" "$(snapshot)"
 
 new_session
@@ -116,4 +132,4 @@ current=$(snapshot)
 expect_snapshot "1|50|70|60|$((base+120))|$((base+180))|NULL" "$current"
 echo 'INTERIM_WITHOUT_START: reconstructed snapshot (not certified)'
 [[ "$sequence" == 3 ]]
-printf 'ACCOUNTING_ORDER_CHARACTERIZATION_COMPLETE cases=8 changed=%s billing_ready=false\n' "$risks"
+printf 'ACCOUNTING_ORDER_CHARACTERIZATION_COMPLETE cases=8 changed=%s missing_replies=%s billing_ready=false\n' "$risks" "$missing_replies"

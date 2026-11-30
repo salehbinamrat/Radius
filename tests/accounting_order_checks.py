@@ -30,7 +30,12 @@ if args == ['packet']:
         old[1:4] = [u,v,d]; old[5:7] = [t,t]
     elif old[6] == 'NULL':
         old[1:4] = [u,v,d]; old[5] = t
+    else:
+        if os.environ.get('ORDER_FAIL_TRANSPORT') == '1': sys.exit(1)
+        print('NO_REPLY')
+        sys.exit(0)
     p.write_text(json.dumps(rows))
+    print('ACK')
 else:
     assert args[:6] == ['compose','exec','-T','db','psql','-X'], args
     if 'DELETE FROM radacct' in body:
@@ -50,7 +55,9 @@ class AccountingOrderChecks(unittest.TestCase):
             scripts = root / 'scripts'; scripts.mkdir()
             shutil.copyfile(SCRIPT, scripts / SCRIPT.name)
             (root / '.env').write_text('RADIUS_SECRET=' + 'a'*48 + '\n')
-            (scripts / 'lab-radius-pap.sh').write_text('lab_radius_accounting() { docker packet; }\n')
+            (scripts / 'lab-radius-pap.sh').write_text(
+                'lab_radius_accounting() { local r; r=$(docker packet) && [[ "$r" == ACK ]]; }\n'
+                'lab_radius_accounting_observe() { docker packet; }\n')
             mock = root / 'docker'; mock.write_text(MOCK); mock.chmod(0o700)
             state = root / 'state.json'
             env = {**os.environ,'PATH': str(root)+os.pathsep+os.environ['PATH'],
@@ -58,11 +65,16 @@ class AccountingOrderChecks(unittest.TestCase):
             for fail in ('0','1'):
                 result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_FAIL_CLEANUP':fail},capture_output=True,text=True,timeout=30)
                 self.assertEqual(result.returncode, int(fail), result.stderr)
-                self.assertIn('cases=8 changed=4 billing_ready=false',result.stdout)
+                self.assertIn('cases=8 changed=4 missing_replies=1 billing_ready=false',result.stdout)
                 self.assertIn('OLD_INTERIM: CHANGED',result.stdout)
                 self.assertIn('INTERIM_AFTER_STOP: PRESERVED',result.stdout)
                 self.assertNotIn('a'*48,result.stdout+result.stderr)
                 if fail == '0': self.assertEqual(state.read_text(),'{}')
+            result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_FAIL_TRANSPORT':'1'},capture_output=True,text=True,timeout=30)
+            self.assertEqual(result.returncode,1)
+            self.assertNotIn('ACCOUNTING_ORDER_CHARACTERIZATION_COMPLETE',result.stdout)
+            self.assertIn('Synthetic accounting response failed: Interim-Update offset=270',result.stderr)
+            self.assertEqual(state.read_text(),'{}')
             result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'LAB_ACCOUNTING_ORDER_ACK':''},capture_output=True,text=True,timeout=5)
             self.assertEqual(result.returncode,2)
 
