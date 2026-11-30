@@ -38,8 +38,27 @@ set -euo pipefail
 [[ "$1 $2 $3 $4 $5 $6" == '-x -r 1 -t 3 -S' ]]
 [[ "$(stat -c %a "$7")" == 600 ]]
 [[ "$(cat "$7")" == "$FIXTURE_SECRET" ]]
-[[ "$8 $9" == '127.0.0.1:1812 auth' ]]
 payload=$(cat)
+if [[ "$FIXTURE_MODE" == acct-* ]]; then
+  [[ "$8 $9" == '127.0.0.1:1813 acct' ]]
+  [[ "$payload" == *'Acct-Status-Type = Interim-Update'* ]]
+  [[ "$payload" == *'Acct-Input-Gigawords = 1'* ]]
+  [[ "$payload" == *'Acct-Output-Octets = 7'* ]]
+  touch "$FIXTURE_MARKER"
+  printf 'Shared secret: %s\\n' "$FIXTURE_SECRET"
+  case "$FIXTURE_MODE" in
+    acct-ok) printf 'Received Accounting-Response Id 1\\n' ;;
+    acct-diagnostic) printf 'Expected Accounting-Response\\n' ;;
+    acct-duplicate) printf 'Received Accounting-Response Id 1\\nReceived Accounting-Response Id 2\\n' ;;
+    acct-wrong) printf 'Received Access-Accept Id 1\\n' ;;
+    acct-failure) printf 'Received Accounting-Response Id 1\\n'; exit 1 ;;
+    acct-timeout) exit 124 ;;
+    acct-mixed) printf 'Received Accounting-Response Id 1\\nReceived Access-Reject Id 1\\n' ;;
+    *) exit 99 ;;
+  esac
+  exit 0
+fi
+[[ "$8 $9" == '127.0.0.1:1812 auth' ]]
 [[ "$payload" == *"User-Name = \\"lab_0123456789ab\\""* ]]
 [[ "$payload" == *"User-Password = \\"$FIXTURE_PASSWORD\\""* ]]
 [[ "$payload" == *'Message-Authenticator = 0x00'* ]]
@@ -64,17 +83,32 @@ esac
                     ("wrongrate", "Access-Accept", "256k/1024k", False),
                     ("duplicate", "Access-Accept", "", False),
                     ("timeout", "Access-Reject", "", False),
-                    ("reject", "Access-Accept", "", False)):
+                    ("reject", "Access-Accept", "", False),
+                    ("acct-ok", "Accounting-Response", "", True),
+                    ("acct-diagnostic", "Accounting-Response", "", False),
+                    ("acct-duplicate", "Accounting-Response", "", False),
+                    ("acct-wrong", "Accounting-Response", "", False),
+                    ("acct-failure", "Accounting-Response", "", False),
+                    ("acct-timeout", "Accounting-Response", "", False),
+                    ("acct-mixed", "Accounting-Response", "", False)):
                 with self.subTest(mode=mode, expected=expected):
                     marker.unlink(missing_ok=True)
                     env = {**os.environ, "PATH": str(fakebin) + os.pathsep + os.environ["PATH"],
                            "TMPDIR": str(fixture_tmp), "FIXTURE_SECRET": secret,
                            "FIXTURE_PASSWORD": password, "FIXTURE_READER": str(reader),
                            "FIXTURE_MARKER": str(marker), "FIXTURE_MODE": mode}
-                    result = subprocess.run(
-                        ["bash", "-c", 'set -euo pipefail; source "$1"; lab_radius_pap "$2" "$3" "$4" "$5"',
-                         "bash", str(HELPER), "lab_0123456789ab", password, expected, rate],
-                        env=env, capture_output=True, timeout=10)
+                    if mode.startswith("acct-"):
+                        args = ["bash", "-c", 'set -euo pipefail; source "$1"; lab_radius_accounting',
+                                "bash", str(HELPER)]
+                        packet = (b'User-Name = "lab_0123456789ab"\n'
+                                  b'Acct-Status-Type = Interim-Update\n'
+                                  b'Acct-Input-Gigawords = 1\nAcct-Output-Octets = 7\n')
+                    else:
+                        args = ["bash", "-c", 'set -euo pipefail; source "$1"; lab_radius_pap "$2" "$3" "$4" "$5"',
+                                "bash", str(HELPER), "lab_0123456789ab", password, expected, rate]
+                        packet = None
+                    result = subprocess.run(args, input=packet, env=env,
+                                            capture_output=True, timeout=10)
                     self.assertTrue(marker.is_file(), "fake protocol client must have run")
                     self.assertEqual(result.returncode == 0, ok)
                     self.assertEqual(result.stdout + result.stderr, b"")
@@ -96,3 +130,13 @@ esac
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("run: bash scripts/smoke-test.sh", ci)
         self.assertIn("run: bash scripts/lab-account-smoke.sh", ci)
+
+    def test_accounting_smokes_use_shared_protected_transport(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        for name in ("accounting-wire-smoke.sh", "lab-sessions-smoke.sh"):
+            source = (ROOT / "scripts" / name).read_text()
+            self.assertIn("source scripts/lab-radius-pap.sh", source)
+            self.assertIn("| lab_radius_accounting", source)
+            self.assertNotIn("radclient", source)
+            self.assertLess(source.index("set +x"), source.index("source .env"))
+            self.assertIn("run: bash scripts/" + name, ci)

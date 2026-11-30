@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # End-to-end read-only lab session browsing. Never changes a production NAS.
+set +x
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 [[ -f .env ]] || { echo 'Run scripts/setup.sh first' >&2; exit 1; }
 set -a; source .env; set +a
 : "${RADIUS_SECRET:?}" "${ADMIN_USER:?}" "${ADMIN_PASSWORD:?}"
 API=http://127.0.0.1:8080/api
+source scripts/lab-radius-pap.sh
+umask 077
 log=$(mktemp)
 username='' plan_id='' outsider="other_$(python3 -c 'import secrets;print(secrets.token_hex(6))')"
 cleanup(){
@@ -53,8 +56,7 @@ send_packet(){
     printf 'Acct-Input-Octets = %s\n' "$in_octets"
     printf 'Acct-Output-Octets = %s\n' "$out_octets"
     printf 'Acct-Session-Time = 60\n'
-  } | docker compose exec -T radius radclient -x 127.0.0.1:1813 acct "$RADIUS_SECRET" >"$log" 2>&1
-  grep -q 'Accounting-Response' "$log" || { echo 'RADIUS Accounting-Response missing' >&2;exit 1; }
+  } | lab_radius_accounting || { echo 'RADIUS Accounting-Response missing or invalid' >&2;exit 1; }
 }
 send_packet "$username" Start 0 0
 send_packet "$username" Interim-Update 1536 4096

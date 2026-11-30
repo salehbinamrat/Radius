@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Isolated accounting transport test through FreeRADIUS (not a MikroTik device).
+set +x
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 [[ -f .env ]] || { echo 'Run scripts/setup.sh first' >&2; exit 1; }
@@ -8,10 +9,9 @@ set -a; source .env; set +a
 username="lab_$(python3 -c 'import secrets;print(secrets.token_hex(6))')"
 session_id="wire_$(python3 -c 'import secrets;print(secrets.token_hex(8))')"
 nas_ip=10.255.70.21
-log=$(mktemp)
+source scripts/lab-radius-pap.sh
 cleanup() {
   local status=$?
-  rm -f "$log"
   if ! docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL' >/dev/null
 DELETE FROM radacct WHERE username=:'username';
 SQL
@@ -36,10 +36,9 @@ send_accounting() {
    if [[ -n "$up_giga" ]]; then printf 'Acct-Input-Gigawords = %s\n' "$up_giga"; fi
    if [[ -n "$down_giga" ]]; then printf 'Acct-Output-Gigawords = %s\n' "$down_giga"; fi
    printf 'Acct-Session-Time = 60\n'
- } | docker compose exec -T radius radclient -x 127.0.0.1:1813 acct "$RADIUS_SECRET" > "$log" 2>&1 || {
-   echo 'radclient accounting packet failed' >&2; exit 1;
+ } | lab_radius_accounting || {
+   echo 'RADIUS accounting packet failed or valid Accounting-Response missing' >&2; exit 1;
  }
- grep -q 'Accounting-Response' "$log" || { echo 'No Accounting-Response' >&2; exit 1; }
 }
 
 assert_row() {
