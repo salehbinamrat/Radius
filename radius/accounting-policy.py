@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Build-time policy for the pinned FreeRADIUS PostgreSQL accounting queries.
+
+Keep upstream INSERT values and unrelated config. Replace active Start,
+Interim-Update and Stop paths, rejecting unexpected upstream layouts.
+"""
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+
+STAGES = {"start": 2, "interim-update": 2, "stop": 3}
+INSERT = "INSERT INTO ${....acct_table1}"
+CONFLICT = "ON CONFLICT (AcctUniqueId)"
+CONT = " \\" + "\n\t\t\t\t"
+NETWORK_FIELDS = ("framedipaddress", "framedipv6address", "framedipv6prefix",
+                  "framedinterfaceid", "delegatedipv6prefix")
+
+
+def replace_stage(match, stage):
+    section = match.group(0)
+    queries = re.findall(r'^\t\t\tquery = "([\s\S]*?)"\n', section, re.M)
+    disabled = re.findall(r'^\t\t\t-query = "', section, re.M)
+    inserts = [q for q in queries if INSERT in q]
+    if (len(queries) != STAGES[stage] or len(disabled) != 1 or len(inserts) != 1
+            or inserts[0].count(CONFLICT) != 1 or inserts[0].count(INSERT) != 1):
+        raise ValueError("Unexpected upstream accounting layout: " + stage)
+    prefix, old_tail = inserts[0].split(CONFLICT)
+    if stage == "start":
+        if "DO UPDATE" not in old_tail or "AcctStartTime =" not in old_tail:
+            raise ValueError("Unexpected upstream Start conflict rule")
+    elif not old_tail.strip().endswith("DO NOTHING"):
+        raise ValueError("Unexpected upstream conflict rule: " + stage)
+    # Aliased target and EXCLUDED refer to the existing locked row and incoming
+    # cumulative values. PostgreSQL rechecks the predicate under the row lock.
+    prefix = prefix.replace(INSERT, INSERT + " AS prior")
+    if stage == "start":
+        # A duplicate or delayed Start never resets an established snapshot.
+        clauses = ["DO UPDATE SET acctuniqueid = prior.acctuniqueid"]
+    else:
+        duration = ("COALESCE(EXCLUDED.acctsessiontime, prior.acctsessiontime, 0)"
+                    if stage == "interim-update" else
+                    "COALESCE(EXCLUDED.acctsessiontime, EXTRACT(EPOCH FROM "
+                    "(EXCLUDED.acctupdatetime - prior.acctstarttime))::bigint)")
+        assignments = ["acctupdatetime = EXCLUDED.acctupdatetime",
+                       "acctsessiontime = " + duration,
+                       "acctinputoctets = EXCLUDED.acctinputoctets",
+                       "acctoutputoctets = EXCLUDED.acctoutputoctets"]
+        assignments += [f"{f} = EXCLUDED.{f}" for f in NETWORK_FIELDS]
+        if stage == "interim-update":
+            assignments += ["acctinterval = CASE WHEN EXCLUDED.acctupdatetime > prior.acctupdatetime "
+                            "THEN EXTRACT(EPOCH FROM (EXCLUDED.acctupdatetime - "
+                            "COALESCE(prior.acctupdatetime, prior.acctstarttime)))::bigint "
+                            "ELSE prior.acctinterval END"]
+        else:
+            assignments += ["acctstoptime = EXCLUDED.acctstoptime",
+                            "acctterminatecause = EXCLUDED.acctterminatecause",
+                            "connectinfo_stop = '%{Connect-Info}'"]
+        clauses = ["DO UPDATE SET " + ("," + CONT).join(assignments),
+                   "WHERE prior.acctstoptime IS NULL",
+                   "AND EXCLUDED.acctupdatetime >= COALESCE(prior.acctupdatetime, prior.acctstarttime)",
+                   "AND EXCLUDED.acctupdatetime >= prior.acctstarttime",
+                   "AND EXCLUDED.acctinputoctets >= GREATEST(COALESCE(prior.acctinputoctets, 0), 0)",
+                   "AND EXCLUDED.acctoutputoctets >= GREATEST(COALESCE(prior.acctoutputoctets, 0), 0)",
+                   "AND " + duration + " >= GREATEST(COALESCE(prior.acctsessiontime, 0), 0)"]
+    query = prefix + CONFLICT + CONT + CONT.join(clauses)
+    # SQL accounting tries the next query when an upsert affects zero rows.
+    # ACK a guarded conflict only if that exact session still exists. A
+    # no-op update preserves every logical value; it still writes a tuple.
+    fallback = ('\\\n\t\t\t\tUPDATE ${....acct_table1} SET acctuniqueid = acctuniqueid'
+                + CONT + "WHERE acctuniqueid = '%{Acct-Unique-Session-Id}'")
+    result = '\t\t' + stage + ' {\n\t\t\tquery = "' + query + '"\n'
+    if stage != "start":
+        result += '\t\t\tquery = "' + fallback + '"\n'
+    return result + '\t\t}\n'
+
+
+def transform(source):
+    for stage in STAGES:
+        pattern = r'(?ms)^\t\t' + re.escape(stage) + r' \{\n.*?^\t\t\}\n'
+        source, count = re.subn(pattern, lambda m: replace_stage(m, stage), source)
+        if count != 1:
+            raise ValueError("Missing or duplicate stage: " + stage)
+    return source
+
+
+def apply(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Expected regular native query file")
+    result = transform(path.read_text(encoding="utf-8"))
+    fd, tmp = tempfile.mkstemp(prefix=".acct-policy-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(result)
+        os.chmod(tmp, stat.S_IMODE(info.st_mode))
+        os.chown(tmp, info.st_uid, info.st_gid)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+if __name__ == "__main__":
+    apply(Path(sys.argv[1]))
+    print("Monotonic PostgreSQL accounting query policy applied")

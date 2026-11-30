@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# A02.02 characterization only: synthetic packets against an isolated CI stack.
-# Findings are not a billing acceptance or a correction of FreeRADIUS queries.
+# A02.02B strict acceptance: synthetic packets against an isolated CI stack.
+# Passing is not billing certification.
 set +x
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -17,7 +17,6 @@ base=$(($(date +%s)-900))
 [[ "$base" -gt 0 && "$base" -lt 4294966995 ]]
 sequence=0
 risks=0
-missing_replies=0
 cleanup() {
   local rc=$?
   trap - EXIT
@@ -37,28 +36,14 @@ new_session() {
   sequence=$((sequence+1))
 }
 send() {
-  local stage="$1" offset="$2" duration="$3" up="$4" down="$5" policy="${6:-strict}" result
-  printf 'Sending %s offset=%s policy=%s\n' "$stage" "$offset" "$policy"
-  result=$({
-
+  local stage="$1" offset="$2" duration="$3" up="$4" down="$5"
+  printf 'Sending %s offset=%s\n' "$stage" "$offset"
+  {
     printf 'User-Name = "%s"\nAcct-Session-Id = "%s"\n' "$username" "$session_id"
     printf 'NAS-IP-Address = 10.255.70.21\nNAS-Port = 9\n'
     printf 'Acct-Status-Type = %s\nEvent-Timestamp = %s\n' "$stage" "$((base+offset))"
     printf 'Acct-Session-Time = %s\nAcct-Input-Octets = %s\nAcct-Output-Octets = %s\n' "$duration" "$up" "$down"
-  } | if [[ "$policy" == observe ]]; then
-    lab_radius_accounting_observe
-  else
-    lab_radius_accounting && printf 'ACK\n'
-  fi) || { echo "Synthetic accounting response failed: $stage offset=$offset" >&2; exit 1; }
-  case "$result" in
-    ACK) ;;
-    NO_REPLY)
-      [[ "$policy" == observe ]] || exit 1
-      missing_replies=$((missing_replies+1))
-      printf 'NO_REPLY: %s offset=%s (adverse transport observation)\n' "$stage" "$offset"
-      ;;
-    *) echo 'Unrecognized accounting transport observation' >&2; exit 1 ;;
-  esac
+  } | lab_radius_accounting || { echo "Synthetic accounting response failed: $stage offset=$offset" >&2; exit 1; }
 }
 snapshot() {
   local value
@@ -98,24 +83,32 @@ send Start 0 0 0 0
 send Interim-Update 120 120 1000 2000
 before=$(snapshot)
 expect_snapshot "1|1000|2000|120|$base|$((base+120))|NULL" "$before"
-send Interim-Update 60 60 100 200 observe
+send Interim-Update 60 60 100 200
 compare OLD_INTERIM "$before" "$(snapshot)"
+# Older timestamp with larger counters must not replace the newer snapshot.
+send Interim-Update 90 90 2000 3000
+compare OLD_INTERIM_HIGH_COUNTERS "$before" "$(snapshot)"
+# Duplicate Start on an open session cannot reset its timestamps.
+send Start 30 0 0 0
+compare DUPLICATE_START_OPEN "$before" "$(snapshot)"
 # A newer timestamp with falling counters is a separate risk from delayed delivery.
 send Interim-Update 180 180 1500 2500
 before=$(snapshot)
 expect_snapshot "1|1500|2500|180|$base|$((base+180))|NULL" "$before"
-send Interim-Update 240 240 10 20 observe
+send Interim-Update 240 240 10 20
 compare FALLING_COUNTERS "$before" "$(snapshot)"
+send Stop 250 250 10 20
+compare FALLING_STOP_OPEN "$before" "$(snapshot)"
 send Stop 300 300 2000 3000
 closed=$(snapshot)
 expect_snapshot "1|2000|3000|300|$base|$((base+300))|$((base+300))" "$closed"
-send Interim-Update 270 270 1600 2600 observe
+send Interim-Update 270 270 1600 2600
 compare INTERIM_AFTER_STOP "$closed" "$(snapshot)"
 before=$(snapshot)
-send Stop 300 300 2000 3000 observe
+send Stop 300 300 2000 3000
 compare DUPLICATE_STOP "$before" "$(snapshot)"
 before=$(snapshot)
-send Stop 260 260 1000 1500 observe
+send Stop 260 260 1000 1500
 compare OLD_STOP "$before" "$(snapshot)"
 
 new_session
@@ -123,7 +116,7 @@ send Stop 300 180 300 600
 closed=$(snapshot)
 expect_snapshot "1|300|600|180|$((base+120))|$((base+300))|$((base+300))" "$closed"
 echo 'STOP_WITHOUT_START: reconstructed snapshot (not certified)'
-send Start 120 0 0 0 observe
+send Start 120 0 0 0
 compare START_AFTER_STOP "$closed" "$(snapshot)"
 
 new_session
@@ -132,4 +125,5 @@ current=$(snapshot)
 expect_snapshot "1|50|70|60|$((base+120))|$((base+180))|NULL" "$current"
 echo 'INTERIM_WITHOUT_START: reconstructed snapshot (not certified)'
 [[ "$sequence" == 3 ]]
-printf 'ACCOUNTING_ORDER_CHARACTERIZATION_COMPLETE cases=8 changed=%s missing_replies=%s billing_ready=false\n' "$risks" "$missing_replies"
+[[ "$risks" == 0 ]] || { echo "Accounting order acceptance failed: changed=$risks" >&2; exit 1; }
+printf 'ACCOUNTING_ORDER_ACCEPTANCE_PASS cases=11 changed=0 missing_replies=0 billing_ready=false\n'
