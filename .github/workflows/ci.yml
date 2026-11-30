@@ -184,7 +184,7 @@ jobs:
       - run: bash scripts/lab-account-smoke.sh
       - run: bash scripts/accounting-smoke.sh
       - run: bash scripts/accounting-wire-smoke.sh
-      - name: 'A02.02 accounting order characterization (not billing acceptance)'
+      - name: 'A02.02 accounting order strict acceptance (not billing certification)'
         env:
           LAB_ACCOUNTING_ORDER_ACK: isolated-ci
         run: bash scripts/accounting-order-smoke.sh

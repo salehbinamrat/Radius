@@ -1,0 +1,58 @@
+"""Exercise the native query transformer without downloading upstream code."""
+import importlib.util
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("policy", ROOT / "radius/accounting-policy.py")
+policy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(policy)
+
+
+def fixture():
+    blocks = ["unrelated before\n"]
+    for stage, count in policy.STAGES.items():
+        tail = "DO UPDATE SET AcctStartTime = now()" if stage == "start" else "DO NOTHING"
+        insert = "INSERT INTO " + "${....acct_table1}" + " VALUES (1) ON CONFLICT (AcctUniqueId) " + tail
+        blocks.append('\t\t' + stage + ' {\n\t\t\tquery = "' + insert + '"\n')
+        blocks.extend('\t\t\tquery = "UPDATE old"\n' for _ in range(count-1))
+        blocks.append('\t\t\t-query = "UPDATE disabled"\n\t\t}\n')
+    return ''.join(blocks) + "unrelated after\n"
+
+
+class AccountingPolicyChecks(unittest.TestCase):
+    def test_transformation_fail_closed_and_preserves_unrelated(self):
+        source = fixture()
+        result = policy.transform(source)
+        self.assertTrue(result.startswith("unrelated before\n"))
+        self.assertTrue(result.endswith("unrelated after\n"))
+        self.assertNotIn("UPDATE old", result)
+        self.assertNotIn("UPDATE disabled", result)
+        self.assertEqual(result.count("AS prior"), 3)
+        self.assertEqual(result.count("WHERE prior.acctstoptime IS NULL"), 2)
+        self.assertEqual(result.count("AND EXCLUDED.acctupdatetime >= COALESCE"), 2)
+        for field in ("acctinputoctets", "acctoutputoctets"):
+            self.assertEqual(result.count("AND EXCLUDED." + field + " >= GREATEST"), 2)
+        self.assertEqual(result.count("SET acctuniqueid = acctuniqueid"), 2)
+        self.assertIn("DO UPDATE SET acctuniqueid = prior.acctuniqueid", result)
+        self.assertIn("acctstoptime = EXCLUDED.acctstoptime", result)
+        with self.assertRaises(ValueError):
+            policy.transform(source.replace("DO NOTHING", "DO UPDATE", 1))
+        with self.assertRaises(ValueError):
+            policy.transform(result)
+        with self.assertRaises(ValueError):
+            policy.transform(source.replace('\t\tstop {', '\t\tmissing {'))
+        with self.assertRaises(ValueError):
+            policy.transform(source.replace('\t\t\t-query = "UPDATE disabled"\n', '', 1))
+
+    def test_build_and_strict_real_acceptance(self):
+        docker = (ROOT / "radius/Dockerfile").read_text()
+        self.assertIn("python3 /tmp/accounting-policy.py /opt/etc/raddb/mods-config/sql/main/postgresql/queries.conf", docker)
+        self.assertIn("!accounting-policy.py", (ROOT / "radius/.dockerignore").read_text())
+        smoke = (ROOT / "scripts/accounting-order-smoke.sh").read_text()
+        self.assertNotIn("lab_radius_accounting_observe", smoke)
+        self.assertIn('[[ "$risks" == 0 ]]', smoke)
+        self.assertIn("cases=11 changed=0 missing_replies=0 billing_ready=false", smoke)
+        for marker in ("OLD_INTERIM_HIGH_COUNTERS", "DUPLICATE_START_OPEN", "FALLING_STOP_OPEN"):
+            self.assertIn(marker, smoke)

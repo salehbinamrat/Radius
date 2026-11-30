@@ -3,6 +3,7 @@
 !Dockerfile
 !source-command.sh
 !prepare-native.sh
+!accounting-policy.py
 !sql.template
 !clients.template
 !default.site

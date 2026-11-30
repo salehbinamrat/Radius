@@ -24,16 +24,13 @@ if args == ['packet']:
     old = rows.get(k)
     if old is None:
         rows[k] = [1,u,v,d,t-d,t,t if stage == 'Stop' else 'NULL']
-    elif stage == 'Start':
-        old[4:6] = [t,t]
-    elif stage == 'Stop':
-        old[1:4] = [u,v,d]; old[5:7] = [t,t]
-    elif old[6] == 'NULL':
+    elif os.environ.get('ORDER_FAIL_TRANSPORT') == '1' and stage == 'Interim-Update' and old[6] != 'NULL':
+        sys.exit(1)
+    elif os.environ.get('ORDER_REGRESSION') == '1' and stage == 'Interim-Update' and old[6] == 'NULL' and t < old[5] and d == 60:
         old[1:4] = [u,v,d]; old[5] = t
-    else:
-        if os.environ.get('ORDER_FAIL_TRANSPORT') == '1': sys.exit(1)
-        print('NO_REPLY')
-        sys.exit(0)
+    elif stage != 'Start' and old[6] == 'NULL' and t >= old[5] and d >= old[3] and u >= old[1] and v >= old[2]:
+        old[1:4] = [u,v,d]; old[5] = t
+        if stage == 'Stop': old[6] = t
     p.write_text(json.dumps(rows))
     print('ACK')
 else:
@@ -65,15 +62,20 @@ class AccountingOrderChecks(unittest.TestCase):
             for fail in ('0','1'):
                 result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_FAIL_CLEANUP':fail},capture_output=True,text=True,timeout=30)
                 self.assertEqual(result.returncode, int(fail), result.stderr)
-                self.assertIn('cases=8 changed=4 missing_replies=1 billing_ready=false',result.stdout)
-                self.assertIn('OLD_INTERIM: CHANGED',result.stdout)
+                self.assertIn('cases=11 changed=0 missing_replies=0 billing_ready=false',result.stdout)
+                self.assertIn('OLD_INTERIM: PRESERVED',result.stdout)
                 self.assertIn('INTERIM_AFTER_STOP: PRESERVED',result.stdout)
                 self.assertNotIn('a'*48,result.stdout+result.stderr)
                 if fail == '0': self.assertEqual(state.read_text(),'{}')
             result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_FAIL_TRANSPORT':'1'},capture_output=True,text=True,timeout=30)
             self.assertEqual(result.returncode,1)
-            self.assertNotIn('ACCOUNTING_ORDER_CHARACTERIZATION_COMPLETE',result.stdout)
+            self.assertNotIn('ACCOUNTING_ORDER_ACCEPTANCE_PASS',result.stdout)
             self.assertIn('Synthetic accounting response failed: Interim-Update offset=270',result.stderr)
+            self.assertEqual(state.read_text(),'{}')
+            result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_REGRESSION':'1'},capture_output=True,text=True,timeout=30)
+            self.assertEqual(result.returncode,1)
+            self.assertIn('OLD_INTERIM: CHANGED',result.stdout)
+            self.assertNotIn('ACCOUNTING_ORDER_ACCEPTANCE_PASS',result.stdout)
             self.assertEqual(state.read_text(),'{}')
             result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'LAB_ACCOUNTING_ORDER_ACK':''},capture_output=True,text=True,timeout=5)
             self.assertEqual(result.returncode,2)
