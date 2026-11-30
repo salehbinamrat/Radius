@@ -53,6 +53,8 @@ if [[ "$FIXTURE_MODE" == acct-* ]]; then
     acct-wrong) printf 'Received Access-Accept Id 1\\n' ;;
     acct-failure) printf 'Received Accounting-Response Id 1\\n'; exit 1 ;;
     acct-timeout) exit 124 ;;
+    acct-no-reply) printf 'No reply from server for ID 1 socket 3\\n'; exit 1 ;;
+    acct-bad-verify) printf 'Reply verification failed\\nNo reply from server for ID 1 socket 3\\n'; exit 1 ;;
     acct-mixed) printf 'Received Accounting-Response Id 1\\nReceived Access-Reject Id 1\\n' ;;
     *) exit 99 ;;
   esac
@@ -90,7 +92,15 @@ esac
                     ("acct-wrong", "Accounting-Response", "", False),
                     ("acct-failure", "Accounting-Response", "", False),
                     ("acct-timeout", "Accounting-Response", "", False),
-                    ("acct-mixed", "Accounting-Response", "", False)):
+                    ("acct-mixed", "Accounting-Response", "", False),
+                    ("acct-no-reply", "Accounting-Response", "", False),
+                    ("acct-bad-verify", "Accounting-Response", "", False),
+                    ("acct-ok", "observe", "", True),
+                    ("acct-no-reply", "observe", "", True),
+                    ("acct-bad-verify", "observe", "", False),
+                    ("acct-timeout", "observe", "", False),
+                    ("acct-diagnostic", "observe", "", False),
+                    ("acct-failure", "observe", "", False)):
                 with self.subTest(mode=mode, expected=expected):
                     marker.unlink(missing_ok=True)
                     env = {**os.environ, "PATH": str(fakebin) + os.pathsep + os.environ["PATH"],
@@ -98,7 +108,9 @@ esac
                            "FIXTURE_PASSWORD": password, "FIXTURE_READER": str(reader),
                            "FIXTURE_MARKER": str(marker), "FIXTURE_MODE": mode}
                     if mode.startswith("acct-"):
-                        args = ["bash", "-c", 'set -euo pipefail; source "$1"; lab_radius_accounting',
+                        env.update(CI="true", LAB_ACCOUNTING_ORDER_ACK="isolated-ci")
+                        call = "lab_radius_accounting_observe" if expected == "observe" else "lab_radius_accounting"
+                        args = ["bash", "-c", 'set -euo pipefail; source "$1"; ' + call,
                                 "bash", str(HELPER)]
                         packet = (b'User-Name = "lab_0123456789ab"\n'
                                   b'Acct-Status-Type = Interim-Update\n'
@@ -111,7 +123,11 @@ esac
                                             capture_output=True, timeout=10)
                     self.assertTrue(marker.is_file(), "fake protocol client must have run")
                     self.assertEqual(result.returncode == 0, ok)
-                    self.assertEqual(result.stdout + result.stderr, b"")
+                    if expected == "observe" and ok:
+                        self.assertEqual(result.stdout, b"NO_REPLY\n" if mode == "acct-no-reply" else b"ACK\n")
+                        self.assertEqual(result.stderr, b"")
+                    else:
+                        self.assertEqual(result.stdout + result.stderr, b"")
                     self.assertEqual(list(fixture_tmp.iterdir()), [])
 
     def test_both_real_smokes_use_shared_probe(self):

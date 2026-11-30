@@ -17,8 +17,16 @@ lab_radius_accounting() {
   lab_radius_exchange acct Accounting-Response ""
 }
 
+# Only characterization of replayed packets may observe a missing response.
+# A missing response is adverse evidence, not successful accounting.
+lab_radius_accounting_observe() {
+  [[ "${CI:-}" == true && "${LAB_ACCOUNTING_ORDER_ACK:-}" == isolated-ci ]] || return 1
+  lab_radius_exchange acct Accounting-Response "" observe
+}
+
 lab_radius_exchange() {
-  local mode="$1" expected="$2" rate="$3"
+  local mode="$1" expected="$2" rate="$3" observation="${4:-strict}"
+  [[ "$observation" == strict || ( "$observation" == observe && "$mode/$expected" == acct/Accounting-Response ) ]] || return 1
   case "$mode/$expected" in
     auth/Access-Accept|auth/Access-Reject|acct/Accounting-Response) ;;
     *) return 1 ;;
@@ -38,6 +46,15 @@ lab_radius_exchange() {
     esac
     rc=0
     reply=$(timeout 5s radclient -x -r 1 -t 3 -S "$secret_file" "127.0.0.1:$port" "$3" 2>&1) || rc=$?
+    # The pinned radclient returns 1 and emits this diagnostic when its
+    # own reply deadline expires. Never classify an outer timeout, a
+    # verification/decode error, or a received unexpected packet as no reply.
+    if [[ "$4" == observe && "$rc" == 1 ]] &&
+       grep -Eq "(^|[[:space:]])No reply from server for ID [0-9]+ socket [0-9]+$" <<<"$reply" &&
+       ! grep -Eiq "Received |verification failed|decode failed" <<<"$reply"; then
+      printf "NO_REPLY\n"
+      exit 0
+    fi
     if [[ "$1" != Access-Reject ]]; then
       [[ "$rc" == 0 ]] || exit 1
     else
@@ -50,5 +67,6 @@ lab_radius_exchange() {
     if [[ -n "$2" ]]; then
       grep -Eq "^[[:space:]]*Mikrotik-Rate-Limit[[:space:]]*=[[:space:]]*\"?$2\"?[[:space:]]*$" <<<"$reply"
     fi
-  ' bash "$expected" "$rate" "$mode" >/dev/null 2>&1
+    if [[ "$4" == observe ]]; then printf "ACK\n"; fi
+  ' bash "$expected" "$rate" "$mode" "$observation" 2>/dev/null
 }
