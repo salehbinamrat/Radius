@@ -17,17 +17,23 @@ public static class LabUsageEndpoints
             if (!LabAccountRules.IsLabUsername(username))
                 return Results.BadRequest(new { error = "رقم الكرت التجريبي غير صالح" });
 
-            await using var conn = await db.OpenConnectionAsync(ct);
-            await using (var existence = new NpgsqlCommand("SELECT 1 FROM app_lab_accounts WHERE username=@name", conn))
-            {
-                existence.Parameters.AddWithValue("name", username);
-                if (await existence.ExecuteScalarAsync(ct) is null)
-                    return Results.NotFound(new { error = "الكرت التجريبي غير موجود" });
-            }
-            await using var cmd = new NpgsqlCommand("SELECT * FROM app_lab_usage_snapshot(@name)", conn);
+            // One statement, one PostgreSQL MVCC snapshot. The existing STABLE
+            // aggregate must be evaluated only for a registered lab account.
+            // LEFT JOIN distinguishes a missing account from an unavailable report.
+            const string sql = """
+                SELECT s.upload_bytes, s.download_bytes, s.session_count,
+                       s.open_sessions, s.stale_sessions, s.anomalous_sessions,
+                       s.observed_nas_count, s.latest_accounting_at
+                FROM public.app_lab_accounts l
+                LEFT JOIN LATERAL public.app_lab_usage_snapshot(l.username) s ON true
+                WHERE l.username=@name
+                """;
+            await using var cmd = db.CreateCommand(sql);
             cmd.Parameters.AddWithValue("name", username);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct))
+                return Results.NotFound(new { error = "الكرت التجريبي غير موجود" });
+            if (reader.IsDBNull(2))
                 return Results.Problem("Accounting snapshot unavailable", statusCode: 503);
 
             var report = new LabUsageReport(

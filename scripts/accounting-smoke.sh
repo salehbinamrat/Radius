@@ -33,6 +33,18 @@ account_json=$(curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" -H 'Content-Type: appl
 username=$(printf '%s' "$account_json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["username"])')
 [[ "$username" =~ ^lab_[a-f0-9]{12}$ ]] || { echo 'Invalid lab username' >&2; exit 1; }
 
+# Registered account without any accounting rows returns a non-final zero snapshot.
+curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" "$API/lab-accounts/$username/usage" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+assert r["username"] == sys.argv[1], r
+for key in ("uploadBytes","downloadBytes","totalBytes","sessions","openSessions","staleSessions","anomalousSessions","observedNas"):
+    assert r[key] == 0, (key,r)
+assert r["latestAccountingAt"] is None, r
+assert r["reportIsFinal"] is False and r["billingVerified"] is False and r["quotaEnforced"] is False, r
+' "$username"
+echo 'Registered laboratory account without sessions returns non-final zero snapshot PASS'
+
 # Two separate NAS addresses + two unique sessions. A row stores cumulative,
 # not incremental counters; a repeated Interim-Update updates the same row.
 docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL'
@@ -112,5 +124,22 @@ code=$(curl -sS -u "$ADMIN_USER:$ADMIN_PASSWORD" -o /dev/null -w '%{http_code}' 
 [[ "$code" == 400 ]] || { echo 'Invalid username accepted' >&2; exit 1; }
 code=$(curl -sS -u "$ADMIN_USER:$ADMIN_PASSWORD" -o /dev/null -w '%{http_code}' "$API/lab-accounts/lab_000000000000/usage")
 [[ "$code" == 404 ]] || { echo 'Nonexistent username accepted' >&2; exit 1; }
+
+# Disabled lab accounts retain their historical report. Disable through the API,
+# then remove only the random fixture account to simulate orphaned accounting.
+curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" -X POST "$API/lab-accounts/$username/disable" >/dev/null
+verify 0 1000 3000 0 1
+echo 'Disabled laboratory account retains historical usage snapshot PASS'
+docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL' >/dev/null
+DELETE FROM app_lab_accounts WHERE username=:'username' AND active=false;
+SQL
+rows=$(docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL'
+SELECT count(*) FROM radacct WHERE username=:'username';
+SQL
+)
+[[ "$rows" == 2 ]] || { echo 'Missing orphaned accounting fixture' >&2; exit 1; }
+code=$(curl -sS -u "$ADMIN_USER:$ADMIN_PASSWORD" -o /dev/null -w '%{http_code}' "$API/lab-accounts/$username/usage")
+[[ "$code" == 404 ]] || { echo 'Orphaned accounting exposed without a registered lab account' >&2; exit 1; }
+echo 'Orphaned accounting rows excluded from usage API PASS'
 
 echo 'Phase 3A cumulative accounting from two NASes PASS (report-only)'
