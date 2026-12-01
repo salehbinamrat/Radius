@@ -52,6 +52,26 @@ class LabPreflightTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             lab.validate_loopback_configuration(state)
 
+    def test_explicit_network_namespace_modes_cannot_bypass_port_checks(self):
+        for service in ("db", "schema-init", "api", "radius"):
+            for mode in ("host", "service:api", "container:other", "bridge", None):
+                state = config()
+                state["services"][service]["network_mode"] = mode
+                with self.subTest(service=service, mode=mode):
+                    with self.assertRaises(ValueError):
+                        lab.validate_loopback_configuration(state)
+
+    def test_privileged_services_are_forbidden(self):
+        for service in ("db", "schema-init", "api", "radius"):
+            state = config()
+            state["services"][service]["privileged"] = True
+            with self.subTest(service=service):
+                with self.assertRaises(ValueError):
+                    lab.validate_loopback_configuration(state)
+        state = config()
+        state["services"]["api"]["privileged"] = False
+        self.assertEqual(lab.validate_loopback_configuration(state), 3)
+
     def test_scripts_require_explicit_lab_ack_and_never_echo_secrets(self):
         pre=(ROOT/"scripts/lab-deployment-preflight.sh").read_text()
         perf=(ROOT/"scripts/lab-read-performance.sh").read_text()
