@@ -30,6 +30,10 @@ if args == ['packet']:
         old[1:4] = [u,v,d]; old[5] = t
     elif os.environ.get('ORDER_PARTIAL_REGRESSION') == '1' and stage == 'Interim-Update' and old[6] == 'NULL' and d == 245:
         old[1:4] = [u,v,d]; old[5] = t
+    elif os.environ.get('ORDER_REUSE_MUTATION') == '1' and stage == 'Interim-Update' and old[6] != 'NULL' and d == 60 and u == 700:
+        old[1:4] = [u,v,d]; old[5] = t
+    elif os.environ.get('ORDER_DISTINCT_CONTROL_LOST') == '1' and stage == 'Stop' and old[6] == 'NULL' and u == 1000:
+        pass
     elif stage != 'Start' and old[6] == 'NULL' and t >= old[5] and d >= old[3] and u >= old[1] and v >= old[2]:
         old[1:4] = [u,v,d]; old[5] = t
         if stage == 'Stop': old[6] = t
@@ -62,12 +66,15 @@ class AccountingOrderChecks(unittest.TestCase):
             env = {**os.environ,'PATH': str(root)+os.pathsep+os.environ['PATH'],
                    'CI':'true','LAB_ACCOUNTING_ORDER_ACK':'isolated-ci','ORDER_STATE':str(state)}
             for fail in ('0','1'):
-                result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_FAIL_CLEANUP':fail},capture_output=True,text=True,timeout=30)
+                result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_FAIL_CLEANUP':fail},capture_output=True,text=True,timeout=45)
                 self.assertEqual(result.returncode, int(fail), result.stderr)
                 if fail == '0':
                     self.assertIn('ACCOUNTING_ORDER_ACCEPTANCE_PASS cases=16 changed=0 missing_replies=0 billing_ready=false',result.stdout)
+                    self.assertIn('ACCOUNTING_SESSION_REUSE_CHARACTERIZED cases=4 same_key_usage_suppressed=true billing_ready=false',result.stdout)
+                    self.assertIn('DISTINCT_KEY_CONTROL: new usage retained separately; prior snapshot unchanged',result.stdout)
                 else:
                     self.assertNotIn('ACCOUNTING_ORDER_ACCEPTANCE_PASS',result.stdout)
+                    self.assertNotIn('ACCOUNTING_SESSION_REUSE_CHARACTERIZED',result.stdout)
                     self.assertIn('Synthetic accounting cleanup failed',result.stderr)
                 for label in ('FALLING_UPLOAD_ONLY', 'FALLING_DOWNLOAD_ONLY', 'FALLING_DURATION_ONLY',
                               'DUPLICATE_INTERIM', 'OLD_STOP_HIGH_COUNTERS_OPEN'):
@@ -76,21 +83,28 @@ class AccountingOrderChecks(unittest.TestCase):
                 self.assertIn('INTERIM_AFTER_STOP: PRESERVED',result.stdout)
                 self.assertNotIn('a'*48,result.stdout+result.stderr)
                 if fail == '0': self.assertEqual(state.read_text(),'{}')
-            result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_FAIL_TRANSPORT':'1'},capture_output=True,text=True,timeout=30)
+            result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_FAIL_TRANSPORT':'1'},capture_output=True,text=True,timeout=45)
             self.assertEqual(result.returncode,1)
             self.assertNotIn('ACCOUNTING_ORDER_ACCEPTANCE_PASS',result.stdout)
             self.assertIn('Synthetic accounting response failed: Interim-Update offset=270',result.stderr)
             self.assertEqual(state.read_text(),'{}')
-            result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_REGRESSION':'1'},capture_output=True,text=True,timeout=30)
+            result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_REGRESSION':'1'},capture_output=True,text=True,timeout=45)
             self.assertEqual(result.returncode,1)
             self.assertIn('OLD_INTERIM: CHANGED',result.stdout)
             self.assertNotIn('ACCOUNTING_ORDER_ACCEPTANCE_PASS',result.stdout)
             self.assertEqual(state.read_text(),'{}')
-            result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_PARTIAL_REGRESSION':'1'},capture_output=True,text=True,timeout=30)
+            result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'ORDER_PARTIAL_REGRESSION':'1'},capture_output=True,text=True,timeout=45)
             self.assertEqual(result.returncode,1)
             self.assertIn('FALLING_UPLOAD_ONLY: CHANGED',result.stdout)
             self.assertNotIn('ACCOUNTING_ORDER_ACCEPTANCE_PASS',result.stdout)
             self.assertEqual(state.read_text(),'{}')
+            for fault in ('ORDER_REUSE_MUTATION', 'ORDER_DISTINCT_CONTROL_LOST'):
+                with self.subTest(fault=fault):
+                    result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,fault:'1'},capture_output=True,text=True,timeout=45)
+                    self.assertEqual(result.returncode,1)
+                    self.assertNotIn('ACCOUNTING_ORDER_ACCEPTANCE_PASS',result.stdout)
+                    self.assertNotIn('ACCOUNTING_SESSION_REUSE_CHARACTERIZED',result.stdout)
+                    self.assertEqual(state.read_text(),'{}')
             result = subprocess.run(['bash',str(scripts / SCRIPT.name)],env={**env,'LAB_ACCOUNTING_ORDER_ACK':''},capture_output=True,text=True,timeout=5)
             self.assertEqual(result.returncode,2)
 

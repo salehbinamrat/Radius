@@ -19,6 +19,7 @@ sequence=0
 risks=0
 cases=0
 acceptance_ready=0
+reuse_observed=0
 cleanup() {
   local rc=$?
   trap - EXIT
@@ -31,6 +32,7 @@ SQL
   fi
   if [[ "$rc" == 0 && "$acceptance_ready" == 1 ]]; then
     printf 'ACCOUNTING_ORDER_ACCEPTANCE_PASS cases=%s changed=0 missing_replies=0 billing_ready=false\n' "$cases"
+    printf 'ACCOUNTING_SESSION_REUSE_CHARACTERIZED cases=%s same_key_usage_suppressed=true billing_ready=false\n' "$reuse_observed"
   fi
   exit "$rc"
 }
@@ -144,6 +146,41 @@ expect_snapshot "1|50|70|60|$((base+120))|$((base+180))|NULL" "$current"
 cases=$((cases+1))
 echo 'INTERIM_WITHOUT_START: reconstructed snapshot (not certified)'
 [[ "$sequence" == 3 ]]
+# A02.03A: characterize a new logical session using the exact same identity
+# attributes after a prior Stop. ACK does not mean that new usage was stored.
+# Keep the existing 16 strict cases distinct from this known limitation.
+new_session
+send Start 0 0 0 0
+send Interim-Update 60 60 100 200
+send Stop 120 120 200 400
+prior_id="$session_id"
+prior_closed=$(snapshot)
+expect_snapshot "1|200|400|120|$base|$((base+120))|$((base+120))" "$prior_closed"
+send Start 180 0 0 0
+expect_snapshot "$prior_closed" "$(snapshot)"
+reuse_observed=$((reuse_observed+1))
+echo 'SAME_KEY_NEW_START: prior closed snapshot retained; new lifecycle not represented'
+send Interim-Update 240 60 700 900
+expect_snapshot "$prior_closed" "$(snapshot)"
+reuse_observed=$((reuse_observed+1))
+echo 'SAME_KEY_NEW_INTERIM: acknowledged usage not represented'
+send Stop 300 120 1000 1500
+expect_snapshot "$prior_closed" "$(snapshot)"
+reuse_observed=$((reuse_observed+1))
+echo 'SAME_KEY_NEW_STOP: acknowledged usage not represented'
+# Positive control: a distinct Acct-Session-Id with the same user and NAS
+# must retain its own independent cumulative snapshot.
+new_session
+[[ "$session_id" != "$prior_id" ]]
+send Start 180 0 0 0
+send Interim-Update 240 60 700 900
+send Stop 300 120 1000 1500
+expect_snapshot "1|1000|1500|120|$((base+180))|$((base+300))|$((base+300))" "$(snapshot)"
+session_id="$prior_id"
+expect_snapshot "$prior_closed" "$(snapshot)"
+reuse_observed=$((reuse_observed+1))
+echo 'DISTINCT_KEY_CONTROL: new usage retained separately; prior snapshot unchanged'
+[[ "$sequence" == 5 && "$reuse_observed" == 4 ]]
 [[ "$risks" == 0 ]] || { echo "Accounting order acceptance failed: changed=$risks" >&2; exit 1; }
 [[ "$cases" == 16 ]] || { echo "Unexpected accounting case count: $cases" >&2; exit 1; }
 # The EXIT handler emits the acceptance marker only after successful cleanup.
