@@ -29,6 +29,11 @@ set -euo pipefail
 [[ "$1 $2 $3 $4 $5 $6" == 'compose exec -T radius bash -c' ]]
 [[ "$*" != *"$FIXTURE_SECRET"* && "$*" != *"$FIXTURE_PASSWORD"* ]]
 command=${7//\\/opt\\/radius\\/radius_secret_input.sh/$FIXTURE_READER}
+if [[ "$FIXTURE_MODE" == acct-docker-failure ]]; then
+  printf 'Docker output: %s\\n' "$FIXTURE_SECRET"
+  printf 'Docker stderr: %s\\n' "$FIXTURE_PASSWORD" >&2
+  exit 99
+fi
 exec bash -c "$command" "${@:8}"
 """)
             client = fakebin / "radclient"
@@ -95,6 +100,7 @@ esac
                     ("acct-mixed", "Accounting-Response", "", False),
                     ("acct-no-reply", "Accounting-Response", "", False),
                     ("acct-bad-verify", "Accounting-Response", "", False),
+                    ("acct-docker-failure", "Accounting-Response", "", False),
                     ("acct-ok", "observe", "", True),
                     ("acct-no-reply", "observe", "", True),
                     ("acct-bad-verify", "observe", "", False),
@@ -121,13 +127,30 @@ esac
                         packet = None
                     result = subprocess.run(args, input=packet, env=env,
                                             capture_output=True, timeout=10)
-                    self.assertTrue(marker.is_file(), "fake protocol client must have run")
+                    self.assertEqual(marker.is_file(), mode != "acct-docker-failure")
                     self.assertEqual(result.returncode == 0, ok)
                     if expected == "observe" and ok:
                         self.assertEqual(result.stdout, b"NO_REPLY\n" if mode == "acct-no-reply" else b"ACK\n")
                         self.assertEqual(result.stderr, b"")
-                    else:
+                    elif ok:
                         self.assertEqual(result.stdout + result.stderr, b"")
+                    else:
+                        reasons = {
+                            "diagnostic": "RESPONSE_COUNT_INVALID", "wrongrate": "RATE_LIMIT_INVALID",
+                            "duplicate": "RESPONSE_COUNT_INVALID", "timeout": "CLIENT_TIMEOUT",
+                            "reject": "CLIENT_FAILED", "acct-diagnostic": "RESPONSE_COUNT_INVALID",
+                            "acct-duplicate": "RESPONSE_COUNT_INVALID", "acct-wrong": "RESPONSE_TYPE_INVALID",
+                            "acct-failure": "CLIENT_FAILED", "acct-timeout": "CLIENT_TIMEOUT",
+                            "acct-mixed": "RESPONSE_COUNT_INVALID", "acct-no-reply": "NO_REPLY",
+                            "acct-bad-verify": "RESPONSE_VERIFICATION_FAILED",
+                            "acct-docker-failure": "CONTAINER_OR_TRANSPORT_FAILED",
+                        }
+                        transport = "acct" if mode.startswith("acct-") else "auth"
+                        self.assertEqual(result.stdout, b"")
+                        self.assertEqual(result.stderr,
+                            f"LAB_RADIUS_EXCHANGE_FAILED mode={transport} reason={reasons[mode]}\n".encode())
+                    self.assertNotIn(secret.encode(), result.stdout + result.stderr)
+                    self.assertNotIn(password.encode(), result.stdout + result.stderr)
                     self.assertEqual(list(fixture_tmp.iterdir()), [])
 
     def test_both_real_smokes_use_shared_probe(self):
