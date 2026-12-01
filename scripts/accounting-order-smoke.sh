@@ -17,6 +17,8 @@ base=$(($(date +%s)-900))
 [[ "$base" -gt 0 && "$base" -lt 4294966995 ]]
 sequence=0
 risks=0
+cases=0
+acceptance_ready=0
 cleanup() {
   local rc=$?
   trap - EXIT
@@ -26,6 +28,9 @@ SQL
   then
     echo 'Synthetic accounting cleanup failed' >&2
     rc=1
+  fi
+  if [[ "$rc" == 0 && "$acceptance_ready" == 1 ]]; then
+    printf 'ACCOUNTING_ORDER_ACCEPTANCE_PASS cases=%s changed=0 missing_replies=0 billing_ready=false\n' "$cases"
   fi
   exit "$rc"
 }
@@ -70,6 +75,7 @@ expect_snapshot() {
 }
 compare() {
   local label="$1" before="$2" after="$3"
+  cases=$((cases+1))
   if [[ "$before" == "$after" ]]; then
     printf '%s: PRESERVED\n' "$label"
   else
@@ -97,6 +103,17 @@ before=$(snapshot)
 expect_snapshot "1|1500|2500|180|$base|$((base+180))|NULL" "$before"
 send Interim-Update 240 240 10 20
 compare FALLING_COUNTERS "$before" "$(snapshot)"
+# Independently regress each cumulative dimension while the others grow.
+send Interim-Update 245 245 1499 2600
+compare FALLING_UPLOAD_ONLY "$before" "$(snapshot)"
+send Interim-Update 246 246 1600 2499
+compare FALLING_DOWNLOAD_ONLY "$before" "$(snapshot)"
+send Interim-Update 247 179 1600 2600
+compare FALLING_DURATION_ONLY "$before" "$(snapshot)"
+send Interim-Update 180 180 1500 2500
+compare DUPLICATE_INTERIM "$before" "$(snapshot)"
+send Stop 170 170 1900 2900
+compare OLD_STOP_HIGH_COUNTERS_OPEN "$before" "$(snapshot)"
 send Stop 250 250 10 20
 compare FALLING_STOP_OPEN "$before" "$(snapshot)"
 send Stop 300 300 2000 3000
@@ -115,6 +132,7 @@ new_session
 send Stop 300 180 300 600
 closed=$(snapshot)
 expect_snapshot "1|300|600|180|$((base+120))|$((base+300))|$((base+300))" "$closed"
+cases=$((cases+1))
 echo 'STOP_WITHOUT_START: reconstructed snapshot (not certified)'
 send Start 120 0 0 0
 compare START_AFTER_STOP "$closed" "$(snapshot)"
@@ -123,7 +141,10 @@ new_session
 send Interim-Update 180 60 50 70
 current=$(snapshot)
 expect_snapshot "1|50|70|60|$((base+120))|$((base+180))|NULL" "$current"
+cases=$((cases+1))
 echo 'INTERIM_WITHOUT_START: reconstructed snapshot (not certified)'
 [[ "$sequence" == 3 ]]
 [[ "$risks" == 0 ]] || { echo "Accounting order acceptance failed: changed=$risks" >&2; exit 1; }
-printf 'ACCOUNTING_ORDER_ACCEPTANCE_PASS cases=11 changed=0 missing_replies=0 billing_ready=false\n'
+[[ "$cases" == 16 ]] || { echo "Unexpected accounting case count: $cases" >&2; exit 1; }
+# The EXIT handler emits the acceptance marker only after successful cleanup.
+acceptance_ready=1

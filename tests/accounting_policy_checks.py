@@ -53,6 +53,9 @@ class AccountingPolicyChecks(unittest.TestCase):
         smoke = (ROOT / "scripts/accounting-order-smoke.sh").read_text()
         self.assertNotIn("lab_radius_accounting_observe", smoke)
         self.assertIn('[[ "$risks" == 0 ]]', smoke)
-        self.assertIn("cases=11 changed=0 missing_replies=0 billing_ready=false", smoke)
-        for marker in ("OLD_INTERIM_HIGH_COUNTERS", "DUPLICATE_START_OPEN", "FALLING_STOP_OPEN"):
+        self.assertIn("cases=%s changed=0 missing_replies=0 billing_ready=false", smoke)
+        self.assertIn('[[ "$cases" == 16 ]]', smoke)
+        for marker in ("OLD_INTERIM_HIGH_COUNTERS", "DUPLICATE_START_OPEN", "FALLING_STOP_OPEN",
+                       "FALLING_UPLOAD_ONLY", "FALLING_DOWNLOAD_ONLY", "FALLING_DURATION_ONLY",
+                       "DUPLICATE_INTERIM", "OLD_STOP_HIGH_COUNTERS_OPEN"):
             self.assertIn(marker, smoke)
