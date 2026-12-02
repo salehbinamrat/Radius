@@ -1,5 +1,6 @@
 from pathlib import Path
 import unittest
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -14,6 +15,36 @@ class RadiusHealthChecks(unittest.TestCase):
         self.assertNotIn('User-Password', source)
         self.assertNotIn('set -x', source)
         self.assertNotIn('18121', source)
+
+    def test_status_response_classifier_is_strict_and_redacted(self):
+        script = ROOT / "radius/health-probe.sh"
+        valid = "Received Access-Accept Id 7 from 127.0.0.1:1812"
+        secret = "synthetic-private-diagnostic"
+        cases = (
+            (0, valid, "", ""),
+            (0, valid, secret, ""),
+            (0, "", valid, "RESPONSE_HEADER_MISSING"),
+            (0, valid+"\\n"+valid, "", "RESPONSE_HEADER_MULTIPLE"),
+            (0, "Received Access-Reject Id 7", "", "RESPONSE_TYPE_INVALID"),
+            (0, "Received Accounting-Response Id 7", "", "RESPONSE_TYPE_INVALID"),
+            (0, valid, "verification failed "+secret, "RESPONSE_VERIFICATION_FAILED"),
+            (0, valid, "Received bad packet "+secret, "RESPONSE_VERIFICATION_FAILED"),
+            (124, "", secret, "CLIENT_TIMEOUT"),
+            (137, valid, secret, "CLIENT_TIMEOUT"),
+            (1, "", "No reply from server for ID 7 socket 3", "NO_REPLY"),
+            (1, valid, secret, "CLIENT_FAILED"),
+            (1, "", secret, "CLIENT_FAILED"),
+        )
+        for rc, reply, diagnostics, reason in cases:
+            with self.subTest(rc=rc, reason=reason):
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; verify_status_reply "$2" "$3" "$4"',
+                     "status-test", str(script), str(rc), reply, diagnostics],
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 1 if reason else 0)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "RADIUS_STATUS_PROBE_FAILED reason="+reason+"\\n" if reason else "")
+                self.assertNotIn(secret, result.stdout+result.stderr)
 
     def test_healthcheck_is_bounded_and_not_a_new_network_listener(self):
         compose = (ROOT / "compose.yaml").read_text()
