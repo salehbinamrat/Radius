@@ -192,6 +192,10 @@ jobs:
         env:
           LAB_ACCOUNTING_RELOAD_ACK: isolated-ci
         run: bash scripts/accounting-nas-reload-smoke.sh
+      - name: 'A02.03C Class session identity characterization (synthetic only)'
+        env:
+          LAB_ACCOUNTING_CLASS_ACK: isolated-ci
+        run: bash scripts/accounting-class-smoke.sh
       - run: bash scripts/ui-smoke.sh
       - name: 'Browser smoke: Chromium + React'
         run: |
