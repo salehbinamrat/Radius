@@ -24,7 +24,7 @@ class RadiusHealthChecks(unittest.TestCase):
             (0, valid, "", ""),
             (0, valid, secret, ""),
             (0, "", valid, "RESPONSE_HEADER_MISSING"),
-            (0, valid+"\\n"+valid, "", "RESPONSE_HEADER_MULTIPLE"),
+            (0, valid+"\n"+valid, "", "RESPONSE_HEADER_MULTIPLE"),
             (0, "Received Access-Reject Id 7", "", "RESPONSE_TYPE_INVALID"),
             (0, "Received Accounting-Response Id 7", "", "RESPONSE_TYPE_INVALID"),
             (0, valid, "verification failed "+secret, "RESPONSE_VERIFICATION_FAILED"),
@@ -43,7 +43,7 @@ class RadiusHealthChecks(unittest.TestCase):
                     capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 1 if reason else 0)
                 self.assertEqual(result.stdout, "")
-                self.assertEqual(result.stderr, "RADIUS_STATUS_PROBE_FAILED reason="+reason+"\\n" if reason else "")
+                self.assertEqual(result.stderr, "RADIUS_STATUS_PROBE_FAILED reason="+reason+"\n" if reason else "")
                 self.assertNotIn(secret, result.stdout+result.stderr)
 
     def test_healthcheck_is_bounded_and_not_a_new_network_listener(self):
