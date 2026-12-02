@@ -19,11 +19,12 @@ class_a="0x61693a$(openssl rand -hex 16)"
 class_b="0x61693a$(openssl rand -hex 16)"
 [[ "$username" =~ ^lab_[a-f0-9]{12}$ && "$session_id" =~ ^class_[a-f0-9]{16}$ ]]
 [[ "$class_a" =~ ^0x61693a[a-f0-9]{32}$ && "$class_b" =~ ^0x61693a[a-f0-9]{32}$ && "$class_a" != "$class_b" ]]
+original_session_id="$session_id"
 base=$(($(date +%s)-900))
 [[ "$base" -gt 0 && "$base" -lt 4294966995 ]]
 sql() {
   docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -U radius -d radius \
-    -v username="$username" -v other_user="$other_user" -v base="$base" -v session_id="$session_id"
+    -v username="$username" -v other_user="$other_user" -v base="$base" -v session_id="$session_id" -v original_session_id="$original_session_id"
 }
 count_rows() {
   sql <<'SQL'
@@ -36,7 +37,8 @@ cleanup() {
   local rc=$? remaining
   trap - EXIT
   if ! sql <<'SQL' >/dev/null
-DELETE FROM radacct WHERE username IN (:'username', :'other_user') AND acctsessionid=:'session_id';
+DELETE FROM radacct WHERE username IN (:'username', :'other_user')
+ AND (acctsessionid=:'session_id' OR acctsessionid=:'original_session_id');
 SQL
   then
     echo 'Class fixture cleanup failed' >&2
@@ -49,6 +51,7 @@ SQL
   if [[ "$rc" == 0 && "$ready" == 1 ]]; then
     echo 'ACCOUNTING_CLASS_IDENTITY_CHARACTERIZED cycles=2 replays=2 distinct_keys=2 billing_ready=false'
     echo 'ACCOUNTING_CLASS_SCOPE_PRESERVED mismatches=6 billing_ready=false'
+    echo 'ACCOUNTING_CLASS_LOSS_CHARACTERIZED cases=3 rows=2 double_count_risk=true billing_ready=false'
   fi
   exit "$rc"
 }
@@ -56,7 +59,10 @@ trap cleanup EXIT
 packet() {
   local token="$1" stage="$2" offset="$3" duration="$4" up="$5" down="$6"
   local owner="${7:-$username}" nas="${8:-192.0.2.243}"
-  printf 'User-Name = "%s"\nAcct-Session-Id = "%s"\nClass = %s\n' "$owner" "$session_id" "$token"
+  printf 'User-Name = "%s"\nAcct-Session-Id = "%s"\n' "$owner" "$session_id"
+  if [[ -n "$token" ]]; then
+    printf 'Class = %s\n' "$token"
+  fi
   printf 'NAS-IP-Address = %s\nNAS-Port = 9\n' "$nas"
   printf 'Acct-Status-Type = %s\nEvent-Timestamp = %s\n' "$stage" "$((base+offset))"
   printf 'Acct-Session-Time = %s\nAcct-Input-Octets = %s\nAcct-Output-Octets = %s\n' "$duration" "$up" "$down"
@@ -78,7 +84,8 @@ SELECT acctsessionid || '|' || host(nasipaddress) ||
  '|' || (EXTRACT(EPOCH FROM acctupdatetime)::bigint - :'base'::bigint)::text ||
  '|' || COALESCE((EXTRACT(EPOCH FROM acctstoptime)::bigint - :'base'::bigint)::text,'NULL') ||
  '|' || acctsessiontime::text || '|' || acctinputoctets::text || '|' || acctoutputoctets::text
-FROM radacct WHERE username=:'username' ORDER BY acctstarttime, acctuniqueid;
+FROM radacct WHERE username=:'username' AND acctsessionid=:'session_id'
+ORDER BY acctstarttime, acctinputoctets, acctuniqueid;
 SQL
 }
 check() {
@@ -120,4 +127,33 @@ FROM radacct WHERE username=:'username' AND acctsessionid=:'session_id';
 SQL
 )
 [[ "$keys" == '2|2' ]] || { echo 'Class distinct key control failed' >&2; exit 1; }
+# Characterization only: a device drops Class mid-cycle and later restores it.
+# The existing fallback key differs from the Class key; cumulative snapshots
+# can represent the SAME logical session twice. Never treat this as billing.
+session_id="class_$(openssl rand -hex 8)"
+[[ "$session_id" =~ ^class_[a-f0-9]{16}$ && "$session_id" != "$original_session_id" ]]
+send_packet "$class_a" Start 360 0 0 0
+send_packet "$class_a" Interim-Update 420 60 100 200
+with_class="$session_id|192.0.2.243|360|420|NULL|60|100|200"
+check "$with_class"
+send_packet "" Interim-Update 480 120 200 400
+without_class="$session_id|192.0.2.243|360|480|NULL|120|200|400"
+check "$with_class"$'\n'"$without_class"
+echo 'CLASS_MISSING_INTERIM: second cumulative snapshot observed'
+send_packet "" Stop 540 180 300 600
+without_class="$session_id|192.0.2.243|360|540|540|180|300|600"
+check "$with_class"$'\n'"$without_class"
+echo 'CLASS_MISSING_STOP: fallback closed; original still open'
+send_packet "$class_a" Stop 540 180 300 600
+closed="$session_id|192.0.2.243|360|540|540|180|300|600"
+check "$closed"$'\n'"$closed"
+echo 'CLASS_RESTORED_STOP: two equal closed cumulative snapshots'
+totals=$(sql <<'SQL'
+SELECT count(*)::text || '|' || count(DISTINCT acctuniqueid)::text ||
+ '|' || sum(acctinputoctets)::text || '|' || sum(acctoutputoctets)::text
+FROM radacct WHERE username=:'username' AND acctsessionid=:'session_id';
+SQL
+)
+[[ "$totals" == '2|2|600|1200' && "$(count_rows)" == 4 ]] ||
+  { echo 'Class loss characterization totals differ' >&2; exit 1; }
 ready=1
