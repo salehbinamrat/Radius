@@ -1,0 +1,99 @@
+"""Control-flow regression for the synthetic Class probe; not protocol evidence."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts/accounting-class-smoke.sh"
+MOCK = r'''#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+state = Path(os.environ["CLASS_STATE"])
+rows = json.loads(state.read_text()) if state.exists() else {}
+fault = os.environ.get("CLASS_FAULT", "")
+args = sys.argv[1:]
+body = sys.stdin.read()
+if args == ["packet"]:
+    a = dict(line.split(" = ", 1) for line in body.splitlines())
+    key = a["Class"]
+    session = a["Acct-Session-Id"].strip('"')
+    assert a["NAS-IP-Address"] == "192.0.2.243"
+    assert key.startswith("0x61693a") and len(key) == 40
+    t, d, up, down = [int(a[x]) for x in ("Event-Timestamp", "Acct-Session-Time", "Acct-Input-Octets", "Acct-Output-Octets")]
+    stage = a["Acct-Status-Type"]
+    if fault == "transport": sys.exit(1)
+    if fault == "collision": key = session
+    if not rows: base = t
+    else: base = next(iter(rows.values()))[0]
+    offset = t-base
+    old = rows.get(key)
+    if old is None:
+        rows[key] = [base, session, a["NAS-IP-Address"], offset-d, offset,
+                     offset if stage == "Stop" else "NULL", d, up, down]
+    elif old[5] == "NULL" and stage != "Start":
+        old[4:9] = [offset, offset if stage == "Stop" else "NULL", d, up, down]
+    if fault == "replay" and stage == "Stop" and offset == 120 and len(rows) == 2:
+        for other in rows.values():
+            if other[5] == "NULL": other[7] = 1
+    state.write_text(json.dumps(rows))
+    print("ACK")
+else:
+    assert args[:6] == ["compose","exec","-T","db","psql","-X"]
+    assert any(x.startswith("username=lab_") for x in args)
+    if "DELETE FROM radacct" in body:
+        assert "username=:'username'" in body and "acctsessionid=:'session_id'" in body
+        if fault == "cleanup": sys.exit(1)
+        if fault != "residue": state.write_text("{}")
+    elif "count(DISTINCT" in body:
+        print("2|1" if fault == "keys" else str(len(rows))+"|"+str(len(rows)))
+    elif "SELECT count(*)" in body:
+        print(1 if fault == "occupied" else len(rows))
+    else:
+        assert "host(nasipaddress)" in body and "acctstarttime" in body
+        for row in sorted(rows.values(), key=lambda r:r[3]):
+            print("|".join(map(str,row[1:])))
+'''
+
+class AccountingClassChecks(unittest.TestCase):
+    def test_control_flow(self):
+        for fault, code, error in (
+                ("", 0, ""), ("outside", 2, "outside disposable CI"),
+                ("occupied", 1, "identity already in use"),
+                ("transport", 1, "transport failed"), ("collision", 1, "snapshot differs"),
+                ("replay", 1, "snapshot differs"), ("keys", 1, "distinct key control failed"),
+                ("cleanup", 1, "cleanup failed"), ("residue", 1, "cleanup verification failed")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                scripts = root / "scripts"
+                scripts.mkdir()
+                shutil.copyfile(SCRIPT, scripts / SCRIPT.name)
+                (root / ".env").write_text("RADIUS_SECRET="+"a"*48+"\n")
+                (scripts / "lab-radius-pap.sh").write_text(
+                    'lab_radius_accounting() { local r; r=$(docker packet) && [[ "$r" == ACK ]]; }\n')
+                mock = root / "docker"
+                mock.write_text(MOCK)
+                mock.chmod(0o700)
+                state = root / "state.json"
+                env = {**os.environ, "PATH": str(root)+os.pathsep+os.environ["PATH"],
+                       "CI": "true", "LAB_ACCOUNTING_CLASS_ACK": "" if fault == "outside" else "isolated-ci",
+                       "CLASS_STATE": str(state), "CLASS_FAULT": fault}
+                result = subprocess.run(["bash", str(scripts / SCRIPT.name)], env=env,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual("ACCOUNTING_CLASS_IDENTITY_CHARACTERIZED cycles=2 replays=2 distinct_keys=2 billing_ready=false"
+                                 in result.stdout, code == 0)
+                if error: self.assertIn(error, result.stderr)
+                self.assertNotIn("a"*48, result.stdout+result.stderr)
+                if fault in ("outside", "occupied"):
+                    self.assertFalse(state.exists())
+                elif fault not in ("cleanup", "residue"):
+                    self.assertEqual(state.read_text(), "{}")
+
+    def test_ci_requires_real_probe(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("LAB_ACCOUNTING_CLASS_ACK: isolated-ci", ci)
+        self.assertIn("run: bash scripts/accounting-class-smoke.sh", ci)
+        self.assertNotIn("lab_radius_accounting_observe", SCRIPT.read_text())
