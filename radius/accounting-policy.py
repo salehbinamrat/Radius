@@ -2,7 +2,8 @@
 """Build-time policy for the pinned FreeRADIUS PostgreSQL accounting queries.
 
 Keep upstream INSERT values and unrelated config. Replace active Start,
-Interim-Update and Stop paths, rejecting unexpected upstream layouts.
+Interim-Update and Stop paths and guard NAS Accounting-On/Off bulk closure,
+rejecting unexpected upstream layouts.
 """
 import os
 from pathlib import Path
@@ -77,7 +78,37 @@ def replace_stage(match, stage):
     return result + '\t\t}\n'
 
 
+def guard_nas_reload(source):
+    # Accounting-Off references the same active Accounting-On query.
+    pattern = r'(?ms)^\t\taccounting-on \{\n.*?^\t\t\}\n'
+    matches = list(re.finditer(pattern, source))
+    off = r'(?m)^\t\taccounting-off \{\n\t\t\tquery = "\$\{\.\.accounting-on\.query\}"\n\t\t\}\n'
+    if len(matches) != 1 or len(re.findall(off, source)) != 1:
+        raise ValueError("Unexpected NAS accounting reload layout")
+    section = matches[0].group(0)
+    queries = re.findall(r'^\t\t\tquery = "([\s\S]*?)"\n', section, re.M)
+    if len(queries) != 1 or len(re.findall(r'^\t\t\t-query = "', section, re.M)) != 1:
+        raise ValueError("Unexpected NAS accounting reload query count")
+    query = queries[0]
+    anchor = "AND AcctStartTime <= ${....event_timestamp}"
+    scope = "AND NASIPAddress= '%{%{NAS-IPv6-Address}:-%{NAS-IP-Address}}'"
+    duration = "(${....event_timestamp_epoch} - EXTRACT(EPOCH FROM(AcctStartTime)))"
+    if (query.count(anchor) != 1 or query.count(scope) != 1
+            or query.count("WHERE AcctStopTime IS NULL") != 1
+            or query.count("AcctSessionTime = " + duration) != 1
+            or not query.endswith(anchor)):
+        raise ValueError("Unexpected NAS accounting reload SQL")
+    # A delayed reboot/off event must not close a session with a newer
+    # observed update, nor reduce its reported cumulative duration.
+    # Do not synthesize an ACK when no eligible rows are affected.
+    guard = (CONT + "AND ${....event_timestamp} >= COALESCE(AcctUpdateTime, AcctStartTime)"
+             + CONT + "AND " + duration + " >= GREATEST(COALESCE(AcctSessionTime, 0), 0)")
+    changed = section.replace(query, query + guard, 1)
+    return source[:matches[0].start()] + changed + source[matches[0].end():]
+
+
 def transform(source):
+    source = guard_nas_reload(source)
     for stage in STAGES:
         pattern = r'(?ms)^\t\t' + re.escape(stage) + r' \{\n.*?^\t\t\}\n'
         source, count = re.subn(pattern, lambda m: replace_stage(m, stage), source)

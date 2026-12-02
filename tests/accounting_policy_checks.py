@@ -11,7 +11,15 @@ spec.loader.exec_module(policy)
 
 
 def fixture():
-    blocks = ["unrelated before\n"]
+    reload_query = ("UPDATE ${....acct_table1} SET AcctSessionTime = "
+                    "(${....event_timestamp_epoch} - EXTRACT(EPOCH FROM(AcctStartTime))) "
+                    "WHERE AcctStopTime IS NULL "
+                    "AND NASIPAddress= '%{%{NAS-IPv6-Address}:-%{NAS-IP-Address}}' "
+                    "AND AcctStartTime <= ${....event_timestamp}")
+    blocks = ["unrelated before\n",
+              '\t\taccounting-on {\n\t\t\tquery = "' + reload_query + '"\n'
+              '\t\t\t-query = "INSERT INTO nasreload"\n\t\t}\n',
+              '\t\taccounting-off {\n\t\t\tquery = "${..accounting-on.query}"\n\t\t}\n']
     for stage, count in policy.STAGES.items():
         tail = "DO UPDATE SET AcctStartTime = now()" if stage == "start" else "DO NOTHING"
         insert = "INSERT INTO " + "${....acct_table1}" + " VALUES (1) ON CONFLICT (AcctUniqueId) " + tail
@@ -45,6 +53,26 @@ class AccountingPolicyChecks(unittest.TestCase):
             policy.transform(source.replace('\t\tstop {', '\t\tmissing {'))
         with self.assertRaises(ValueError):
             policy.transform(source.replace('\t\t\t-query = "UPDATE disabled"\n', '', 1))
+
+    def test_nas_reload_scope_and_fail_closed_layout(self):
+        source = fixture()
+        result = policy.transform(source)
+        self.assertIn("AND ${....event_timestamp} >= COALESCE(AcctUpdateTime, AcctStartTime)", result)
+        self.assertIn(">= GREATEST(COALESCE(AcctSessionTime, 0), 0)", result)
+        self.assertIn("WHERE AcctStopTime IS NULL", result)
+        self.assertIn("AND NASIPAddress= ", result)
+        self.assertIn('query = "${..accounting-on.query}"', result)
+        self.assertIn('-query = "INSERT INTO nasreload"', result)
+        for broken in (source.replace("AND NASIPAddress=", "AND OtherAddress="),
+                       source.replace("AcctStartTime <= ", "AcctStartTime < "),
+                       source.replace("${..accounting-on.query}", "SELECT 1"),
+                       source.replace("accounting-on {", "other-on {"),
+                       source.replace("AcctSessionTime = ", "AcctSessionTime = 0 + ")):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                policy.transform(broken)
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("run: bash scripts/accounting-nas-reload-smoke.sh", ci)
+        self.assertIn("LAB_ACCOUNTING_RELOAD_ACK: isolated-ci", ci)
 
     def test_build_and_strict_real_acceptance(self):
         docker = (ROOT / "radius/Dockerfile").read_text()

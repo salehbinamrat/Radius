@@ -188,6 +188,10 @@ jobs:
         env:
           LAB_ACCOUNTING_ORDER_ACK: isolated-ci
         run: bash scripts/accounting-order-smoke.sh
+      - name: 'A02.03B NAS reload monotonic acceptance (isolated synthetic data)'
+        env:
+          LAB_ACCOUNTING_RELOAD_ACK: isolated-ci
+        run: bash scripts/accounting-nas-reload-smoke.sh
       - run: bash scripts/ui-smoke.sh
       - name: 'Browser smoke: Chromium + React'
         run: |
