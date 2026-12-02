@@ -52,7 +52,12 @@ cat > "$tmp/runtime/Dockerfile" <<'DOCKER'
 ARG UPSTREAM_IMAGE
 FROM ${UPSTREAM_IMAGE}
 # Required PostgreSQL driver and existing migration/runtime tooling.
-RUN apk add --no-cache libpq bash python3 py3-psycopg2 postgresql16-client ca-certificates
+RUN set -eu; \
+    apk add --no-cache libpq bash python3 py3-psycopg2 postgresql16-client ca-certificates \
+    'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'; \
+    for pkg in 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'; do \
+        apk info --exists "$pkg"; \
+    done
 DOCKER
 docker build --no-cache --iidfile "$tmp/candidate-image-id" \
   --build-arg "UPSTREAM_IMAGE=$upstream_tag" "$tmp/runtime"

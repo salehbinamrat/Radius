@@ -58,7 +58,7 @@
         },
         {
           "from_version": "3.5.9-r1",
-          "to_version": "3.5.9-r2",
+          "to_version": "3.5.10-r0",
           "packages": [
             "libcrypto3",
             "libssl3",
@@ -66,12 +66,27 @@
             "openssl-dev"
           ],
           "evidence_runs": [
-            46589704238,
-            46642576852
+            46914602979,
+            46914587329
           ],
           "evidence_artifacts": [
-            15459946696,
-            15486948429
+            15626802864
+          ]
+        },
+        {
+          "from_version": "1.37.0-r31",
+          "to_version": "1.37.0-r32",
+          "packages": [
+            "busybox",
+            "busybox-binsh",
+            "ssl_client"
+          ],
+          "evidence_runs": [
+            46914602979,
+            46914587329
+          ],
+          "evidence_artifacts": [
+            15626802864
           ]
         }
       ]
@@ -101,6 +116,37 @@
             45981456810,
             46079599666,
             46079594667
+          ]
+        },
+        {
+          "from_version": "3.5.9-r0",
+          "to_version": "3.5.10-r0",
+          "packages": [
+            "libcrypto3",
+            "libssl3"
+          ],
+          "evidence_runs": [
+            46914602979,
+            46914587329
+          ],
+          "evidence_artifacts": [
+            15626802864
+          ]
+        },
+        {
+          "from_version": "1.37.0-r31",
+          "to_version": "1.37.0-r32",
+          "packages": [
+            "busybox",
+            "busybox-binsh",
+            "ssl_client"
+          ],
+          "evidence_runs": [
+            46914602979,
+            46914587329
+          ],
+          "evidence_artifacts": [
+            15626802864
           ]
         }
       ]
