@@ -11,6 +11,8 @@ set -a; source .env; set +a
 : "${RADIUS_SECRET:?}"
 source scripts/lab-radius-pap.sh
 username="lab_$(openssl rand -hex 6)"
+other_user="lab_$(openssl rand -hex 6)"
+[[ "$other_user" =~ ^lab_[a-f0-9]{12}$ && "$other_user" != "$username" ]]
 session_id="class_$(openssl rand -hex 8)"
 # Upstream Class prefix 'ai:' encoded as hex, followed by 16 random bytes.
 class_a="0x61693a$(openssl rand -hex 16)"
@@ -21,11 +23,11 @@ base=$(($(date +%s)-900))
 [[ "$base" -gt 0 && "$base" -lt 4294966995 ]]
 sql() {
   docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -U radius -d radius \
-    -v username="$username" -v base="$base" -v session_id="$session_id"
+    -v username="$username" -v other_user="$other_user" -v base="$base" -v session_id="$session_id"
 }
 count_rows() {
   sql <<'SQL'
-SELECT count(*) FROM radacct WHERE username=:'username';
+SELECT count(*) FROM radacct WHERE username IN (:'username', :'other_user');
 SQL
 }
 [[ "$(count_rows)" == 0 ]] || { echo 'Class fixture identity already in use' >&2; exit 1; }
@@ -34,7 +36,7 @@ cleanup() {
   local rc=$? remaining
   trap - EXIT
   if ! sql <<'SQL' >/dev/null
-DELETE FROM radacct WHERE username=:'username' AND acctsessionid=:'session_id';
+DELETE FROM radacct WHERE username IN (:'username', :'other_user') AND acctsessionid=:'session_id';
 SQL
   then
     echo 'Class fixture cleanup failed' >&2
@@ -46,19 +48,28 @@ SQL
   fi
   if [[ "$rc" == 0 && "$ready" == 1 ]]; then
     echo 'ACCOUNTING_CLASS_IDENTITY_CHARACTERIZED cycles=2 replays=2 distinct_keys=2 billing_ready=false'
+    echo 'ACCOUNTING_CLASS_SCOPE_PRESERVED mismatches=6 billing_ready=false'
   fi
   exit "$rc"
 }
 trap cleanup EXIT
-send() {
+packet() {
   local token="$1" stage="$2" offset="$3" duration="$4" up="$5" down="$6"
-  printf 'Class probe %s offset=%s\n' "$stage" "$offset"
-  {
-    printf 'User-Name = "%s"\nAcct-Session-Id = "%s"\nClass = %s\n' "$username" "$session_id" "$token"
-    printf 'NAS-IP-Address = 192.0.2.243\nNAS-Port = 9\n'
-    printf 'Acct-Status-Type = %s\nEvent-Timestamp = %s\n' "$stage" "$((base+offset))"
-    printf 'Acct-Session-Time = %s\nAcct-Input-Octets = %s\nAcct-Output-Octets = %s\n' "$duration" "$up" "$down"
-  } | lab_radius_accounting || { echo "Class probe transport failed: $stage offset=$offset" >&2; exit 1; }
+  local owner="${7:-$username}" nas="${8:-192.0.2.243}"
+  printf 'User-Name = "%s"\nAcct-Session-Id = "%s"\nClass = %s\n' "$owner" "$session_id" "$token"
+  printf 'NAS-IP-Address = %s\nNAS-Port = 9\n' "$nas"
+  printf 'Acct-Status-Type = %s\nEvent-Timestamp = %s\n' "$stage" "$((base+offset))"
+  printf 'Acct-Session-Time = %s\nAcct-Input-Octets = %s\nAcct-Output-Octets = %s\n' "$duration" "$up" "$down"
+}
+send_packet() {
+  packet "$@" | lab_radius_accounting || { echo "Class probe transport failed: $2 offset=$3" >&2; exit 1; }
+}
+observe_mismatch() {
+  local result
+  result=$(packet "$@" | LAB_ACCOUNTING_ORDER_ACK=isolated-ci lab_radius_accounting_observe) ||
+    { echo 'Class scope observation transport failed' >&2; exit 1; }
+  [[ "$result" == ACK || "$result" == NO_REPLY ]] || exit 1
+  printf 'Class scope mismatch observed: %s response=%s\n' "$2" "$result"
 }
 snapshot() {
   sql <<'SQL'
@@ -76,22 +87,32 @@ check() {
   [[ "$actual" == "$1" ]] || { echo 'Class identity snapshot differs' >&2; exit 1; }
 }
 # Same user, NAS, port and Acct-Session-Id, but two independent Class values.
-send "$class_a" Start 0 0 0 0
-send "$class_a" Interim-Update 60 60 100 200
-send "$class_a" Stop 120 120 200 400
+send_packet "$class_a" Start 0 0 0 0
+send_packet "$class_a" Interim-Update 60 60 100 200
+send_packet "$class_a" Stop 120 120 200 400
 first="$session_id|192.0.2.243|0|120|120|120|200|400"
 check "$first"
-send "$class_b" Start 180 0 0 0
-send "$class_b" Interim-Update 240 60 700 900
+send_packet "$class_b" Start 180 0 0 0
+send_packet "$class_b" Interim-Update 240 60 700 900
 second_open="$session_id|192.0.2.243|180|240|NULL|60|700|900"
 check "$first"$'\n'"$second_open"
+# Same Class/session key with a different synthetic owner or NAS must
+# not change the open snapshot or create a second foreign row.
+for stage in Start Interim-Update Stop; do
+  observe_mismatch "$class_b" "$stage" 250 70 800 1000 "$other_user" 192.0.2.243
+  check "$first"$'\n'"$second_open"
+  [[ "$(count_rows)" == 2 ]] || { echo 'Class scope row count differs' >&2; exit 1; }
+  observe_mismatch "$class_b" "$stage" 260 80 900 1100 "$username" 192.0.2.244
+  check "$first"$'\n'"$second_open"
+  [[ "$(count_rows)" == 2 ]] || { echo 'Class scope row count differs' >&2; exit 1; }
+done
 # Old-cycle replay must not touch either the old closed row or the new open one.
-send "$class_a" Stop 120 120 200 400
+send_packet "$class_a" Stop 120 120 200 400
 check "$first"$'\n'"$second_open"
-send "$class_b" Stop 300 120 1000 1500
+send_packet "$class_b" Stop 300 120 1000 1500
 second_closed="$session_id|192.0.2.243|180|300|300|120|1000|1500"
 check "$first"$'\n'"$second_closed"
-send "$class_b" Stop 300 120 1000 1500
+send_packet "$class_b" Stop 300 120 1000 1500
 check "$first"$'\n'"$second_closed"
 keys=$(sql <<'SQL'
 SELECT count(*)::text || '|' || count(DISTINCT acctuniqueid)::text

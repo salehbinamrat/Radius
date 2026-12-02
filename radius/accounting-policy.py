@@ -37,9 +37,16 @@ def replace_stage(match, stage):
     # Aliased target and EXCLUDED refer to the existing locked row and incoming
     # cumulative values. PostgreSQL rechecks the predicate under the row lock.
     prefix = prefix.replace(INSERT, INSERT + " AS prior")
+    # Native Class keys omit User-Name and NAS address. Keep the existing
+    # key and refuse mutation of a row with a different stored scope.
+    # The reported NAS address is not an authenticated device identity.
+    scope = ["prior.username IS NOT DISTINCT FROM EXCLUDED.username",
+             "prior.nasipaddress IS NOT DISTINCT FROM EXCLUDED.nasipaddress",
+             "prior.acctsessionid IS NOT DISTINCT FROM EXCLUDED.acctsessionid"]
     if stage == "start":
         # A duplicate or delayed Start never resets an established snapshot.
-        clauses = ["DO UPDATE SET acctuniqueid = prior.acctuniqueid"]
+        clauses = ["DO UPDATE SET acctuniqueid = prior.acctuniqueid",
+                   "WHERE " + scope[0]] + ["AND " + x for x in scope[1:]]
     else:
         duration = ("COALESCE(EXCLUDED.acctsessiontime, prior.acctsessiontime, 0)"
                     if stage == "interim-update" else
@@ -61,6 +68,7 @@ def replace_stage(match, stage):
                             "connectinfo_stop = '%{Connect-Info}'"]
         clauses = ["DO UPDATE SET " + ("," + CONT).join(assignments),
                    "WHERE prior.acctstoptime IS NULL",
+                   *("AND " + x for x in scope),
                    "AND EXCLUDED.acctupdatetime >= COALESCE(prior.acctupdatetime, prior.acctstarttime)",
                    "AND EXCLUDED.acctupdatetime >= prior.acctstarttime",
                    "AND EXCLUDED.acctinputoctets >= GREATEST(COALESCE(prior.acctinputoctets, 0), 0)",
@@ -70,8 +78,15 @@ def replace_stage(match, stage):
     # SQL accounting tries the next query when an upsert affects zero rows.
     # ACK a guarded conflict only if that exact session still exists. A
     # no-op update preserves every logical value; it still writes a tuple.
+    # Mirror the pinned INSERT expressions exactly (Stop has no IPv4
+    # zero default). Never acknowledge a foreign stored scope via fallback.
+    nas = ("%{%{NAS-IPv6-Address}:-%{NAS-IP-Address}}" if stage == "stop"
+           else "%{%{%{NAS-IPv6-Address}:-%{NAS-IP-Address}}:-0.0.0.0}")
     fallback = ('\\\n\t\t\t\tUPDATE ${....acct_table1} SET acctuniqueid = acctuniqueid'
-                + CONT + "WHERE acctuniqueid = '%{Acct-Unique-Session-Id}'")
+                + CONT + "WHERE acctuniqueid = '%{Acct-Unique-Session-Id}'"
+                + CONT + "AND username IS NOT DISTINCT FROM '%{SQL-User-Name}'"
+                + CONT + "AND nasipaddress IS NOT DISTINCT FROM '" + nas + "'::inet"
+                + CONT + "AND acctsessionid IS NOT DISTINCT FROM '%{Acct-Session-Id}'")
     result = '\t\t' + stage + ' {\n\t\t\tquery = "' + query + '"\n'
     if stage != "start":
         result += '\t\t\tquery = "' + fallback + '"\n'

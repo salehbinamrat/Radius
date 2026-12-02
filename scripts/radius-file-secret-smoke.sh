@@ -30,6 +30,7 @@ docker compose -p "$1" -f "$2" run --rm --no-deps \
       if (( i == 20 )); then echo "File-secret RADIUS probe failed" >&2; exit 1; fi
       sleep 1
     done
+    echo "File-secret initial Status-Server PASS"
     # Derive a distinct valid hexadecimal secret without printing it.
     python3 - "$wrong" <<'"'"'PY'"'"'
 import os,sys
@@ -40,10 +41,15 @@ PY
     if RADIUS_SECRET_FILE="$wrong" /usr/local/bin/radius-health-probe.sh; then
       echo "Incorrect mounted secret accepted" >&2; exit 1
     fi
+    echo "File-secret incorrect secret rejected"
     if RADIUS_SECRET=invalid /usr/local/bin/radius-health-probe.sh; then
       echo "Conflicting secret sources accepted" >&2; exit 1
     fi
-    /usr/local/bin/radius-health-probe.sh
+    echo "File-secret conflicting sources rejected"
+    /usr/local/bin/radius-health-probe.sh || {
+      echo "File-secret positive Status-Server after negative probes FAILED" >&2; exit 1;
+    }
+    echo "File-secret positive Status-Server after negative probes PASS"
     # Exercise actual PAP and accounting with the limited SQL login.
     # Do not print packets, credentials or server logs.
     {

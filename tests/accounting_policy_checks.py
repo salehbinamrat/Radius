@@ -54,6 +54,16 @@ class AccountingPolicyChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             policy.transform(source.replace('\t\t\t-query = "UPDATE disabled"\n', '', 1))
 
+    def test_conflict_and_fallback_require_the_same_stored_scope(self):
+        result = policy.transform(fixture())
+        for field in ("username", "nasipaddress", "acctsessionid"):
+            self.assertEqual(result.count("prior." + field + " IS NOT DISTINCT FROM EXCLUDED." + field), 3)
+            self.assertEqual(result.count("AND " + field + " IS NOT DISTINCT FROM "), 2)
+        self.assertEqual(result.count("AND username IS NOT DISTINCT FROM '%{SQL-User-Name}'"), 2)
+        self.assertIn("AND nasipaddress IS NOT DISTINCT FROM '%{%{%{NAS-IPv6-Address}:-%{NAS-IP-Address}}:-0.0.0.0}'::inet", result)
+        self.assertIn("AND nasipaddress IS NOT DISTINCT FROM '%{%{NAS-IPv6-Address}:-%{NAS-IP-Address}}'::inet", result)
+        self.assertEqual(result.count("AND acctsessionid IS NOT DISTINCT FROM '%{Acct-Session-Id}'"), 2)
+
     def test_nas_reload_scope_and_fail_closed_layout(self):
         source = fixture()
         result = policy.transform(source)

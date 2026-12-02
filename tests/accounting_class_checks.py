@@ -20,7 +20,8 @@ if args == ["packet"]:
     a = dict(line.split(" = ", 1) for line in body.splitlines())
     key = a["Class"]
     session = a["Acct-Session-Id"].strip('"')
-    assert a["NAS-IP-Address"] == "192.0.2.243"
+    assert a["NAS-IP-Address"] in ("192.0.2.243", "192.0.2.244")
+    owner = a["User-Name"].strip('"')
     assert key.startswith("0x61693a") and len(key) == 40
     t, d, up, down = [int(a[x]) for x in ("Event-Timestamp", "Acct-Session-Time", "Acct-Input-Octets", "Acct-Output-Octets")]
     stage = a["Acct-Status-Type"]
@@ -32,8 +33,10 @@ if args == ["packet"]:
     old = rows.get(key)
     if old is None:
         rows[key] = [base, session, a["NAS-IP-Address"], offset-d, offset,
-                     offset if stage == "Stop" else "NULL", d, up, down]
-    elif old[5] == "NULL" and stage != "Start":
+                     offset if stage == "Stop" else "NULL", d, up, down, owner]
+    elif old[5] == "NULL" and stage != "Start" and (
+            (old[9] == owner and old[2] == a["NAS-IP-Address"]) or fault == "scope"):
+
         old[4:9] = [offset, offset if stage == "Stop" else "NULL", d, up, down]
     if fault == "replay" and stage == "Stop" and offset == 120 and len(rows) == 2:
         for other in rows.values():
@@ -44,7 +47,7 @@ else:
     assert args[:6] == ["compose","exec","-T","db","psql","-X"]
     assert any(x.startswith("username=lab_") for x in args)
     if "DELETE FROM radacct" in body:
-        assert "username=:'username'" in body and "acctsessionid=:'session_id'" in body
+        assert "username IN (:'username', :'other_user')" in body and "acctsessionid=:'session_id'" in body
         if fault == "cleanup": sys.exit(1)
         if fault != "residue": state.write_text("{}")
     elif "count(DISTINCT" in body:
@@ -54,7 +57,7 @@ else:
     else:
         assert "host(nasipaddress)" in body and "acctstarttime" in body
         for row in sorted(rows.values(), key=lambda r:r[3]):
-            print("|".join(map(str,row[1:])))
+            print("|".join(map(str,row[1:9])))
 '''
 
 class AccountingClassChecks(unittest.TestCase):
@@ -63,7 +66,8 @@ class AccountingClassChecks(unittest.TestCase):
                 ("", 0, ""), ("outside", 2, "outside disposable CI"),
                 ("occupied", 1, "identity already in use"),
                 ("transport", 1, "transport failed"), ("collision", 1, "snapshot differs"),
-                ("replay", 1, "snapshot differs"), ("keys", 1, "distinct key control failed"),
+                ("replay", 1, "snapshot differs"), ("scope", 1, "snapshot differs"),
+                ("keys", 1, "distinct key control failed"),
                 ("cleanup", 1, "cleanup failed"), ("residue", 1, "cleanup verification failed")):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -72,7 +76,8 @@ class AccountingClassChecks(unittest.TestCase):
                 shutil.copyfile(SCRIPT, scripts / SCRIPT.name)
                 (root / ".env").write_text("RADIUS_SECRET="+"a"*48+"\n")
                 (scripts / "lab-radius-pap.sh").write_text(
-                    'lab_radius_accounting() { local r; r=$(docker packet) && [[ "$r" == ACK ]]; }\n')
+                    'lab_radius_accounting() { local r; r=$(docker packet) && [[ "$r" == ACK ]]; }\n'
+                    'lab_radius_accounting_observe() { docker packet; }\n')
                 mock = root / "docker"
                 mock.write_text(MOCK)
                 mock.chmod(0o700)
@@ -85,6 +90,8 @@ class AccountingClassChecks(unittest.TestCase):
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual("ACCOUNTING_CLASS_IDENTITY_CHARACTERIZED cycles=2 replays=2 distinct_keys=2 billing_ready=false"
                                  in result.stdout, code == 0)
+                self.assertEqual("ACCOUNTING_CLASS_SCOPE_PRESERVED mismatches=6 billing_ready=false"
+                                 in result.stdout, code == 0)
                 if error: self.assertIn(error, result.stderr)
                 self.assertNotIn("a"*48, result.stdout+result.stderr)
                 if fault in ("outside", "occupied"):
@@ -96,4 +103,5 @@ class AccountingClassChecks(unittest.TestCase):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("LAB_ACCOUNTING_CLASS_ACK: isolated-ci", ci)
         self.assertIn("run: bash scripts/accounting-class-smoke.sh", ci)
-        self.assertNotIn("lab_radius_accounting_observe", SCRIPT.read_text())
+        self.assertIn('packet "$@" | lab_radius_accounting', SCRIPT.read_text())
+        self.assertIn('packet "$@" | LAB_ACCOUNTING_ORDER_ACK=isolated-ci lab_radius_accounting_observe', SCRIPT.read_text())
