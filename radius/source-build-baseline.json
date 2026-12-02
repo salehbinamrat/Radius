@@ -55,6 +55,24 @@
             46079599666,
             46079594667
           ]
+        },
+        {
+          "from_version": "3.5.9-r1",
+          "to_version": "3.5.9-r2",
+          "packages": [
+            "libcrypto3",
+            "libssl3",
+            "openssl",
+            "openssl-dev"
+          ],
+          "evidence_runs": [
+            46589704238,
+            46642576852
+          ],
+          "evidence_artifacts": [
+            15459946696,
+            15486948429
+          ]
         }
       ]
     },

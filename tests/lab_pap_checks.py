@@ -45,14 +45,20 @@ set -euo pipefail
 [[ "$(cat "$7")" == "$FIXTURE_SECRET" ]]
 payload=$(cat)
 if [[ "$FIXTURE_MODE" == acct-* ]]; then
-  [[ "$8 $9" == '127.0.0.1:1813 acct' ]]
+  [[ "$8 ${9} ${10}" == '-s 127.0.0.1:1813 acct' ]]
+  summary() {
+    printf 'Packet summary:\\n Accepted : 1\\n Rejected : 0\\n Lost : 0\\n Passed filter : 1\\n Failed filter : 0\\n'
+  }
   [[ "$payload" == *'Acct-Status-Type = Interim-Update'* ]]
   [[ "$payload" == *'Acct-Input-Gigawords = 1'* ]]
   [[ "$payload" == *'Acct-Output-Octets = 7'* ]]
   touch "$FIXTURE_MARKER"
   printf 'Shared secret: %s\\n' "$FIXTURE_SECRET"
   case "$FIXTURE_MODE" in
-    acct-ok) printf 'Received Accounting-Response Id 1\\n' ;;
+    acct-ok) printf 'Received Accounting-Response Id 1\\n'; summary ;;
+    acct-stderr-header) printf 'Received Accounting-Response Id 1\\n' >&2; summary ;;
+    acct-missing-summary) printf 'Received Accounting-Response Id 1\\n' ;;
+    acct-lost-summary) printf 'Received Accounting-Response Id 1\\n Accepted : 1\\n Rejected : 0\\n Lost : 1\\n Passed filter : 1\\n Failed filter : 0\\n' ;;
     acct-diagnostic) printf 'Expected Accounting-Response\\n' ;;
     acct-duplicate) printf 'Received Accounting-Response Id 1\\nReceived Accounting-Response Id 2\\n' ;;
     acct-wrong) printf 'Received Access-Accept Id 1\\n' ;;
@@ -101,6 +107,9 @@ esac
                     ("acct-no-reply", "Accounting-Response", "", False),
                     ("acct-bad-verify", "Accounting-Response", "", False),
                     ("acct-docker-failure", "Accounting-Response", "", False),
+                    ("acct-stderr-header", "Accounting-Response", "", False),
+                    ("acct-missing-summary", "Accounting-Response", "", False),
+                    ("acct-lost-summary", "Accounting-Response", "", False),
                     ("acct-ok", "observe", "", True),
                     ("acct-no-reply", "observe", "", True),
                     ("acct-bad-verify", "observe", "", False),
@@ -136,14 +145,17 @@ esac
                         self.assertEqual(result.stdout + result.stderr, b"")
                     else:
                         reasons = {
-                            "diagnostic": "RESPONSE_COUNT_INVALID", "wrongrate": "RATE_LIMIT_INVALID",
-                            "duplicate": "RESPONSE_COUNT_INVALID", "timeout": "CLIENT_TIMEOUT",
-                            "reject": "CLIENT_FAILED", "acct-diagnostic": "RESPONSE_COUNT_INVALID",
-                            "acct-duplicate": "RESPONSE_COUNT_INVALID", "acct-wrong": "RESPONSE_TYPE_INVALID",
+                            "diagnostic": "RESPONSE_HEADER_MISSING", "wrongrate": "RATE_LIMIT_INVALID",
+                            "duplicate": "RESPONSE_HEADER_MULTIPLE", "timeout": "CLIENT_TIMEOUT",
+                            "reject": "CLIENT_FAILED", "acct-diagnostic": "RESPONSE_HEADER_MISSING",
+                            "acct-duplicate": "RESPONSE_HEADER_MULTIPLE", "acct-wrong": "RESPONSE_TYPE_INVALID",
                             "acct-failure": "CLIENT_FAILED", "acct-timeout": "CLIENT_TIMEOUT",
-                            "acct-mixed": "RESPONSE_COUNT_INVALID", "acct-no-reply": "NO_REPLY",
+                            "acct-mixed": "RESPONSE_HEADER_MULTIPLE", "acct-no-reply": "NO_REPLY",
                             "acct-bad-verify": "RESPONSE_VERIFICATION_FAILED",
                             "acct-docker-failure": "CONTAINER_OR_TRANSPORT_FAILED",
+                            "acct-stderr-header": "RESPONSE_HEADER_MISSING",
+                            "acct-missing-summary": "ACCOUNTING_SUMMARY_INVALID",
+                            "acct-lost-summary": "ACCOUNTING_SUMMARY_INVALID",
                         }
                         transport = "acct" if mode.startswith("acct-") else "auth"
                         self.assertEqual(result.stdout, b"")

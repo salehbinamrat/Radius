@@ -187,3 +187,25 @@ class SecurityEvidenceChecks(unittest.TestCase):
                         both.replace(b"other-1.0-r0", b"other-2.0-r0")):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 evidence.inventory(invalid, expected, "build")
+
+    def test_reviewed_openssl_build_transition_requires_complete_group(self):
+        names = ["libcrypto3", "libssl3", "openssl", "openssl-dev"]
+        # setUp substitutes synthetic inventories; inspect the actual baseline.
+        actual = json.loads(evidence.BASELINE.read_text())["inventories"]
+        transitions = [t for t in actual["build"]["additional_reviewed_transitions"]
+                       if t["packages"] == names]
+        self.assertEqual(len(transitions), 1)
+        self.assertFalse(any(set(x["packages"]) & set(names)
+                             for x in actual["runtime"]["additional_reviewed_transitions"]))
+        raw = ("".join(n + "-3.5.9-r1\n" for n in names) + "other-1.0-r0\n").encode()
+        expected = {"count": 5, "sha256": hashlib.sha256(raw).hexdigest(),
+                    "additional_reviewed_transitions": transitions}
+        updated = raw.replace(b"3.5.9-r1", b"3.5.9-r2")
+        for valid in (raw, updated):
+            self.assertEqual(evidence.inventory(valid, expected, "build"),
+                             set(valid.decode().splitlines()))
+        for invalid in (updated.replace(b"libssl3-3.5.9-r2", b"libssl3-3.5.9-r1"),
+                        updated.replace(b"openssl-dev-3.5.9-r2", b"openssl-dev-3.5.9-r3"),
+                        updated.replace(b"other-1.0", b"other-2.0")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                evidence.inventory(invalid, expected, "build")
