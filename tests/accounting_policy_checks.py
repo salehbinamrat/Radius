@@ -55,6 +55,8 @@ class AccountingPolicyChecks(unittest.TestCase):
         self.assertIn('[[ "$risks" == 0 ]]', smoke)
         self.assertIn("cases=%s changed=0 missing_replies=0 billing_ready=false", smoke)
         self.assertIn('[[ "$cases" == 16 ]]', smoke)
+        self.assertIn('[[ "$sequence" == 5 && "$reuse_observed" == 4 ]]', smoke)
+        self.assertIn('same_key_usage_suppressed=true billing_ready=false', smoke)
         for marker in ("OLD_INTERIM_HIGH_COUNTERS", "DUPLICATE_START_OPEN", "FALLING_STOP_OPEN",
                        "FALLING_UPLOAD_ONLY", "FALLING_DOWNLOAD_ONLY", "FALLING_DURATION_ONLY",
                        "DUPLICATE_INTERIM", "OLD_STOP_HIGH_COUNTERS_OPEN"):

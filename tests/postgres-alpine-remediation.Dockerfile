@@ -15,6 +15,13 @@ RUN set -eu; \
     fi; \
     apk info -v libxml2
 
+# Patch the inherited BusyBox and OpenSSL binaries before flattening.
+RUN set -eu; \
+    apk add --no-cache 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'; \
+    for pkg in 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'; do \
+        apk info --exists "$pkg"; \
+    done
+
 # The upstream entrypoint invokes gosu postgres as root. The old gosu
 # binary embeds Go 1.24.6 and is the sole Go binary in the upstream image
 # inventory. Use Alpine's native C privilege-drop helper for this candidate.
@@ -58,6 +65,9 @@ RUN set -eu; \
     test "$(gosu postgres id -g)" = "$(id -g postgres)"; \
     apk info --exists 'libxml2>=2.13.9-r5'; \
     apk info --exists 'su-exec=0.3-r0'; \
+    for pkg in 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'; do \
+        apk info --exists "$pkg"; \
+    done; \
     test -d "$PGDATA"; \
     postgres --version
 ENV POSTGRES_INITDB_ARGS="--locale-provider=icu --icu-locale=en-US --locale=en_US.utf8 --encoding=UTF8"

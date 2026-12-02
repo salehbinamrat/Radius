@@ -1,10 +1,16 @@
 # Source recipe based on the verified upstream Alpine build at 00abf778c.
 # Lab integration candidate only; never approve production from an OS scan alone.
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS build
-RUN apk update && apk add git gcc make libc-dev talloc-dev openssl openssl-dev linux-headers \
+# Security floors for the pinned Alpine base; all packages remain signature-verified.
+# CVE-2026-140044, CVE-2026-107494, CVE-2026-124709 (CI 46914602979).
+RUN set -eu; apk update; apk add git gcc make libc-dev talloc-dev linux-headers \
     pcre-dev libidn-dev krb5-dev samba-dev curl-dev json-c-dev openldap-dev unbound-dev \
     ruby-dev perl-dev python3-dev hiredis-dev libmemcached-dev gdbm-dev \
-    postgresql-dev mariadb-dev unixodbc-dev sqlite-dev
+    postgresql-dev mariadb-dev unixodbc-dev sqlite-dev \
+    'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' 'openssl>=3.5.10-r0' 'openssl-dev>=3.5.10-r0'; \
+    for pkg in 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' 'openssl>=3.5.10-r0' 'openssl-dev>=3.5.10-r0'; do \
+        apk info --exists "$pkg"; \
+    done
 WORKDIR /usr/local/src/repositories/freeradius-server
 RUN set -eu; \
     revision=00abf778c6c0af0320879c2b1ade9cf252a42506; \
@@ -26,8 +32,13 @@ RUN set -eu; \
 
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 COPY --from=build /opt /opt
-RUN apk update && apk add talloc libressl pcre libwbclient tzdata libcurl json-c libldap hiredis sqlite-dev \
-    libpq bash python3 py3-psycopg2 postgresql16-client ca-certificates
+# Updating build libraries alone cannot remediate the separate runtime base.
+RUN set -eu; apk update; apk add talloc libressl pcre libwbclient tzdata libcurl json-c libldap hiredis sqlite-dev \
+    libpq bash python3 py3-psycopg2 postgresql16-client ca-certificates \
+    'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'; \
+    for pkg in 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'; do \
+        apk info --exists "$pkg"; \
+    done
 ENV PATH=/opt/sbin:/opt/bin:$PATH
 COPY source-command.sh /usr/local/bin/freeradius
 COPY prepare-native.sh /usr/local/bin/prepare-native.sh

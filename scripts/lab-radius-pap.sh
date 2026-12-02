@@ -32,41 +32,87 @@ lab_radius_exchange() {
     *) return 1 ;;
   esac
   [[ -z "$rate" || ( "$mode/$expected" == auth/Access-Accept && "$rate" =~ ^[0-9]+k/[0-9]+k$ ) ]] || return 1
-  docker compose exec -T radius bash -c '
+  local result rc=0
+  # Only fixed diagnostic tokens may cross the container boundary. Never
+  # forward radclient output (which may contain credentials) or Docker stderr.
+  result=$(docker compose exec -T radius bash -c '
     set +x
     set -euo pipefail
     umask 077
-    secret_file=$(mktemp)
-    trap "rm -f -- \"\$secret_file\"" EXIT
-    bash /opt/radius/radius_secret_input.sh RADIUS_SECRET >"$secret_file"
+    fail() { printf "%s\n" "$1"; exit 1; }
+    secret_file=$(mktemp) || fail SECRET_FILE_FAILED
+    trap "rm -f -- \"\$secret_file\" \"\${error_file:-}\"" EXIT
+    error_file=$(mktemp) || fail SECRET_FILE_FAILED
+    bash /opt/radius/radius_secret_input.sh RADIUS_SECRET >"$secret_file" || fail SECRET_READ_FAILED
     case "$3" in
       auth) port=1812 ;;
       acct) port=1813 ;;
       *) exit 1 ;;
     esac
     rc=0
-    reply=$(timeout 5s radclient -x -r 1 -t 3 -S "$secret_file" "127.0.0.1:$port" "$3" 2>&1) || rc=$?
+    summary=()
+    if [[ "$3" == acct ]]; then summary=(-s); fi
+    # Header/summary checks use stdout only; a diagnostic on stderr cannot
+    # create a valid packet header or interleave with one.
+    reply=$(LC_ALL=C timeout 5s radclient -x -r 1 -t 3 -S "$secret_file" "${summary[@]}" "127.0.0.1:$port" "$3" 2>"$error_file") || rc=$?
+    diagnostics=$(cat "$error_file") || fail CLIENT_FAILED
+    combined=$(printf "%s\n%s" "$reply" "$diagnostics")
+    if grep -Eiq "verification failed|decode failed|invalid (response )?authenticator|Received bad packet|Received reply to request we did not send" <<<"$combined"; then
+      fail RESPONSE_VERIFICATION_FAILED
+    fi
     # The pinned radclient returns 1 and emits this diagnostic when its
     # own reply deadline expires. Never classify an outer timeout, a
     # verification/decode error, or a received unexpected packet as no reply.
     if [[ "$4" == observe && "$rc" == 1 ]] &&
-       grep -Eq "(^|[[:space:]])No reply from server for ID [0-9]+ socket [0-9]+$" <<<"$reply" &&
-       ! grep -Eiq "Received |verification failed|decode failed" <<<"$reply"; then
+       grep -Eq "(^|[[:space:]])No reply from server for ID [0-9]+ socket [0-9]+$" <<<"$combined" &&
+       ! grep -Eiq "Received " <<<"$combined"; then
       printf "NO_REPLY\n"
       exit 0
     fi
+    if [[ "$rc" == 124 || "$rc" == 137 ]]; then fail CLIENT_TIMEOUT; fi
+    if [[ "$rc" == 1 ]] &&
+       grep -Eq "(^|[[:space:]])No reply from server for ID [0-9]+ socket [0-9]+$" <<<"$combined" &&
+       ! grep -Eiq "Received " <<<"$combined"; then
+      fail NO_REPLY
+    fi
     if [[ "$1" != Access-Reject ]]; then
-      [[ "$rc" == 0 ]] || exit 1
+      [[ "$rc" == 0 ]] || fail CLIENT_FAILED
     else
-      [[ "$rc" == 0 || "$rc" == 1 ]] || exit 1
+      [[ "$rc" == 0 || "$rc" == 1 ]] || fail CLIENT_FAILED
     fi
     # Require a single actual received response, not the client diagnostic
     # "Expected Access-Accept got Access-Reject".
-    [[ $(grep -Ec "^Received (Access-(Accept|Reject|Challenge)|Accounting-Response)([[:space:]]|$)" <<<"$reply") == 1 ]]
-    grep -Eq "^Received $1([[:space:]]|$)" <<<"$reply"
+    count=$(grep -Ec "^Received (Access-(Accept|Reject|Challenge)|Accounting-Response)([[:space:]]|$)" <<<"$reply") || true
+    [[ "$count" != 0 ]] || fail RESPONSE_HEADER_MISSING
+    [[ "$count" == 1 ]] || fail RESPONSE_HEADER_MULTIPLE
+    grep -Eq "^Received $1([[:space:]]|$)" <<<"$reply" || fail RESPONSE_TYPE_INVALID
+    if [[ "$3" == acct ]]; then
+      for field in Accepted Rejected Lost "Passed filter" "Failed filter"; do
+        expected_count=0
+        if [[ "$field" == Accepted || "$field" == "Passed filter" ]]; then expected_count=1; fi
+        [[ $(grep -Ec "^[[:space:]]*$field[[:space:]]*:" <<<"$reply") == 1 ]] || fail ACCOUNTING_SUMMARY_INVALID
+        grep -Eq "^[[:space:]]*$field[[:space:]]*:[[:space:]]*$expected_count[[:space:]]*$" <<<"$reply" || fail ACCOUNTING_SUMMARY_INVALID
+      done
+    fi
     if [[ -n "$2" ]]; then
-      grep -Eq "^[[:space:]]*Mikrotik-Rate-Limit[[:space:]]*=[[:space:]]*\"?$2\"?[[:space:]]*$" <<<"$reply"
+      grep -Eq "^[[:space:]]*Mikrotik-Rate-Limit[[:space:]]*=[[:space:]]*\"?$2\"?[[:space:]]*$" <<<"$reply" || fail RATE_LIMIT_INVALID
     fi
     if [[ "$4" == observe ]]; then printf "ACK\n"; fi
-  ' bash "$expected" "$rate" "$mode" "$observation" 2>/dev/null
+  ' bash "$expected" "$rate" "$mode" "$observation" 2>/dev/null) || rc=$?
+  if [[ "$rc" != 0 ]]; then
+    case "$result" in
+      SECRET_FILE_FAILED|SECRET_READ_FAILED|CLIENT_TIMEOUT|RESPONSE_VERIFICATION_FAILED|NO_REPLY|CLIENT_FAILED|RESPONSE_HEADER_MISSING|RESPONSE_HEADER_MULTIPLE|ACCOUNTING_SUMMARY_INVALID|RESPONSE_TYPE_INVALID|RATE_LIMIT_INVALID) ;;
+      *) result=CONTAINER_OR_TRANSPORT_FAILED ;;
+    esac
+    printf 'LAB_RADIUS_EXCHANGE_FAILED mode=%s reason=%s\n' "$mode" "$result" >&2
+    return 1
+  fi
+  if [[ "$observation" == observe && ( "$result" == ACK || "$result" == NO_REPLY ) ]]; then
+    printf '%s\n' "$result"
+  elif [[ "$observation" == strict && -z "$result" ]]; then
+    return 0
+  else
+    printf 'LAB_RADIUS_EXCHANGE_FAILED mode=%s reason=UNEXPECTED_TRANSPORT_OUTPUT\n' "$mode" >&2
+    return 1
+  fi
 }

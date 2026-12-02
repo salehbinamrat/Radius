@@ -187,3 +187,68 @@ class SecurityEvidenceChecks(unittest.TestCase):
                         both.replace(b"other-1.0-r0", b"other-2.0-r0")):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 evidence.inventory(invalid, expected, "build")
+
+    def test_reviewed_security_transitions_require_exact_complete_groups(self):
+        actual = json.loads(evidence.BASELINE.read_text())["inventories"]
+        for kind in ("build", "runtime"):
+            openssl_names = ["libcrypto3", "libssl3"]
+            if kind == "build":
+                openssl_names += ["openssl", "openssl-dev"]
+            for names, old, new in (
+                    (openssl_names, "3.5.9-r1" if kind == "build" else "3.5.9-r0", "3.5.10-r0"),
+                    (["busybox", "busybox-binsh", "ssl_client"], "1.37.0-r31", "1.37.0-r32")):
+                with self.subTest(kind=kind, names=names):
+                    transitions = [x for x in actual[kind]["additional_reviewed_transitions"]
+                                   if x["packages"] == names]
+                    self.assertEqual(len(transitions), 1)
+                    self.assertEqual((transitions[0]["from_version"], transitions[0]["to_version"]), (old, new))
+                    raw = ("".join(n + "-" + old + "\n" for n in names) + "other-1.0-r0\n").encode()
+                    expected = {"count": len(names) + 1, "sha256": hashlib.sha256(raw).hexdigest(),
+                                "additional_reviewed_transitions": transitions}
+                    updated = raw.replace(old.encode(), new.encode())
+                    for valid in (raw, updated):
+                        self.assertEqual(evidence.inventory(valid, expected, kind), set(valid.decode().splitlines()))
+                    for invalid in (updated.replace((names[0] + "-" + new).encode(), (names[0] + "-" + old).encode()),
+                                    updated.replace((names[0] + "-" + new).encode(), (names[0] + "-99.0-r0").encode()),
+                                    updated.replace(b"other-1.0", b"other-2.0")):
+                        with self.assertRaises(ValueError):
+                            evidence.inventory(invalid, expected, kind)
+                    if names[0] == "libcrypto3":
+                        with self.assertRaises(ValueError):
+                            evidence.inventory(raw.replace(old.encode(), b"3.5.9-r2"), expected, kind)
+
+    def test_build_and_runtime_security_floors_are_explicit(self):
+        floors = ("busybox>=1.37.0-r32", "busybox-binsh>=1.37.0-r32",
+                  "ssl_client>=1.37.0-r32", "libcrypto3>=3.5.10-r0", "libssl3>=3.5.10-r0")
+        radius = (ROOT / "radius/Dockerfile").read_text()
+        build, runtime = radius.rsplit("\nFROM ", 1)
+        database = (ROOT / "tests/postgres-alpine-remediation.Dockerfile").read_text()
+        patched, flattened = database.split("\nFROM scratch\n", 1)
+        diagnostic = (ROOT / "scripts/freeradius-source-candidate-ci.sh").read_text()
+        for stage in (build, runtime, patched, diagnostic):
+            for floor in floors:
+                self.assertIn("'" + floor + "'", stage)
+            self.assertIn('apk info --exists "$pkg"', stage)
+            self.assertNotIn("--allow-untrusted", stage)
+        for floor in floors:
+            self.assertIn("'" + floor + "'", flattened)
+        self.assertIn('apk info --exists "$pkg"', flattened)
+        self.assertIn("'openssl-dev>=3.5.10-r0'", build)
+
+    def test_reject_openssl_build_runtime_mismatch(self):
+        old = b"apk-tools-1.0-r0\nlibcrypto3-3.5.9-r0\nlibssl3-3.5.9-r0\n"
+        new = old.replace(b"3.5.9-r0", b"3.5.10-r0")
+        transition = {"from_version": "3.5.9-r0", "to_version": "3.5.10-r0",
+                      "packages": ["libcrypto3", "libssl3"]}
+        for kind, raw in (("build", old), ("runtime", new)):
+            self.baseline["inventories"][kind] = {
+                "count": 3, "sha256": hashlib.sha256(old).hexdigest(),
+                "additional_reviewed_transitions": [transition]}
+            (self.root / ("radius-source-" + kind + "-packages.txt")).write_bytes(raw)
+        (self.root / "radius-live-packages.txt").write_bytes(new)
+        self.mutate_report("radius", lambda report: report["Results"][0]["Packages"].extend([
+            {"Name": name, "Version": "3.5.10-r0"} for name in ("libcrypto3", "libssl3")]))
+        with self.assertRaisesRegex(ValueError, "Build/runtime libcrypto3 version mismatch"):
+            evidence.verify(self.root, self.baseline)
+        (self.root / "radius-source-build-packages.txt").write_bytes(new)
+        self.assertEqual(evidence.verify(self.root, self.baseline)["package_coverage"]["alpine_runtime"], 3)
