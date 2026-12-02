@@ -221,7 +221,7 @@ class SecurityEvidenceChecks(unittest.TestCase):
         floors = ("busybox>=1.37.0-r32", "busybox-binsh>=1.37.0-r32",
                   "ssl_client>=1.37.0-r32", "libcrypto3>=3.5.10-r0", "libssl3>=3.5.10-r0")
         radius = (ROOT / "radius/Dockerfile").read_text()
-        build, runtime = radius.split("\nFROM ", 1)
+        build, runtime = radius.rsplit("\nFROM ", 1)
         database = (ROOT / "tests/postgres-alpine-remediation.Dockerfile").read_text()
         patched, flattened = database.split("\nFROM scratch\n", 1)
         diagnostic = (ROOT / "scripts/freeradius-source-candidate-ci.sh").read_text()
