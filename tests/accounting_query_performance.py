@@ -68,6 +68,44 @@ def actual_usage_query():
     return matches[0].replace("@name","%(user)s")
 
 
+def trial_usage_guard_index(cur, guarded, cases, snapshot):
+    # Candidate only: same real API query, same data, no planner forcing.
+    # Roll back the partial index before any subsequent fixture or workload.
+    cur.execute("SAVEPOINT usage_guard_index_trial")
+    try:
+        started=time.perf_counter()
+        cur.execute("""
+            CREATE INDEX idx_perf_usage_duplicate_candidate ON public.radacct
+                (username,nasipaddress,acctsessionid,acctstarttime)
+            WHERE nasipaddress IS NOT NULL
+              AND acctsessionid IS NOT NULL AND acctsessionid <> ''
+              AND acctstarttime IS NOT NULL
+        """)
+        build_ms=(time.perf_counter()-started)*1000
+        cur.execute("ANALYZE public.radacct")
+        cur.execute("SELECT pg_relation_size('public.idx_perf_usage_duplicate_candidate')")
+        size=cur.fetchone()[0]
+        assert size>0, "Candidate index has no storage"
+        print("PERF USAGE INDEX "+json.dumps({
+            "snapshot":snapshot,"bytes":size,"build_ms":round(build_ms,4)
+        },sort_keys=True),flush=True)
+        for label,user,expected in cases:
+            result=sample(cur,guarded,{"user":user},label,"partial-index")
+            assert result==expected, f"Candidate changed exact usage result: {label}"
+    finally:
+        cur.execute("ROLLBACK TO SAVEPOINT usage_guard_index_trial")
+        cur.execute("RELEASE SAVEPOINT usage_guard_index_trial")
+    cur.execute("SELECT to_regclass('public.idx_perf_usage_duplicate_candidate') IS NULL")
+    assert cur.fetchone()==(True,), "Candidate index survived rollback"
+    # Re-measure the original path after index removal to expose warm-cache
+    # and run-order effects instead of claiming a hardware-independent SLA.
+    for label,user,expected in cases:
+        result=sample(cur,guarded,{"user":user},label,"guard-after-rollback")
+        assert result==expected, f"Rollback changed exact usage result: {label}"
+    print(f"PERF USAGE INDEX TRIAL PASS snapshot={snapshot} cases={len(cases)} "
+          "exact_projection=true index_rolled_back=true",flush=True)
+
+
 def compare_usage_guard(cur):
     # Both reads run on the exact same snapshot with the migrated indexes.
     # The baseline is the pre-guard projection, with the same account boundary.
@@ -84,6 +122,7 @@ def compare_usage_guard(cur):
            ("usage-guard-typical","lab_000000000001"),
            ("usage-guard-foreign","lab_0000000004e1"),
            ("usage-guard-missing","lab_ffffffffffff"))
+    clean_results=[]
     for label,user in cases:
         params={"user":user}
         before=sample(cur,legacy,params,label,"pre-guard")
@@ -93,6 +132,8 @@ def compare_usage_guard(cur):
         else:
             assert len(before)==len(after)==1,label
             assert after[0][:8]==before[0] and after[0][8]==0,label
+        clean_results.append((label,user,after))
+    trial_usage_guard_index(cur,guarded,clean_results,"clean")
 
     # Add 100 known duplicate candidates for ONE heavy account, in the
     # existing disposable transaction. Source rows have unique session IDs.
@@ -132,6 +173,10 @@ def compare_usage_guard(cur):
     raw=cur.fetchone()
     assert after[0][:3]==raw,"Raw counters do not match stored rows"
     assert up>0 and down>0
+    trial_usage_guard_index(cur,guarded,[
+        ("usage-guard-100-duplicates",params["user"],after),
+        *clean_results[1:]
+    ],"duplicates")
     print("PERF USAGE GUARD PASS base_rows=100000 duplicate_rows=100 candidate_groups=100 controls=2 raw_totals_preserved=true",flush=True)
 
 
