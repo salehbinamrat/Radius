@@ -21,6 +21,21 @@ class AccountingPerformanceChecks(unittest.TestCase):
             self.assertIn(marker,source)
         self.assertNotIn("enable_seqscan",source)
 
+    def test_usage_guard_benchmark_uses_live_query_and_preserves_raw_data(self):
+        source=(ROOT/"tests/accounting_query_performance.py").read_text()
+        shell=(ROOT/"scripts/accounting-query-performance.sh").read_text()
+        self.assertIn("LabUsageEndpoints.cs:/opt/radius/LabUsageEndpoints.cs:ro",shell)
+        for marker in ("actual_usage_query()", "compare_usage_guard(cur)",
+                       "usage-guard-heavy", "usage-guard-typical",
+                       "usage-guard-foreign", "usage-guard-missing",
+                       "assert before==after==[]", "after[0][8]==0",
+                       "after[0][8]==100", "after[0][:8]==before[0]",
+                       "after[0][:3]==raw", "100100",
+                       "PERF USAGE GUARD PASS"):
+            self.assertIn(marker,source)
+        self.assertLess(source.index("            compare_usage_guard(cur)"),
+                        source.index("        conn.rollback()"))
+
     def test_concurrent_write_benchmark_preserves_correctness(self):
         source=(ROOT/"tests/accounting_query_performance.py").read_text()
         for marker in ("ThreadPoolExecutor(max_workers=6)","threading.Barrier(6",
