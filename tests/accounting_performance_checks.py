@@ -38,16 +38,24 @@ class AccountingPerformanceChecks(unittest.TestCase):
 
     def test_usage_shape_trial_keeps_account_scope_and_exact_parity(self):
         source=(ROOT/"tests/accounting_query_performance.py").read_text()
-        for marker in ("WITH rows AS MATERIALIZED", "WHERE a.username=l.username",
-                       "public.app_accounting_row_anomalous(a)", "shape-current-repeat",
+        for marker in ("WITH rows AS MATERIALIZED", "previous_usage_query()",
+                       "candidate = actual_usage_query()", "shape-current-repeat",
                        "assert before==after==repeat==expected",
                        'trial_usage_query_shape(cur,guarded,clean_results,"clean")',
                        'trial_usage_query_shape(cur,guarded,duplicate_results,"duplicates")',
                        "usage-shape-empty", "usage-shape-invalid-identity",
                        "result[0]==(0,0,0,0,0,0,0,None,0)",
                        "result[0][:7]==(6,14,6,4,0,2,1)",
-                       "production_query_unchanged=true"):
+                       "actual_api_query=true"):
             self.assertIn(marker,source)
+
+    def test_live_usage_query_is_account_scoped_and_materialized(self):
+        api=(ROOT/"src/RadiusManager.Api/LabUsageEndpoints.cs").read_text()
+        for marker in ("WITH rows AS MATERIALIZED", "WHERE a.username=l.username",
+                       "public.app_accounting_row_anomalous(a)", "FROM totals CROSS JOIN duplicates",
+                       "GROUP BY nasipaddress,acctsessionid,acctstarttime",
+                       "WHERE l.username=@name", "BillingVerified = false", "QuotaEnforced = false"):
+            self.assertIn(marker,api)
 
     def test_concurrent_write_benchmark_preserves_correctness(self):
         source=(ROOT/"tests/accounting_query_performance.py").read_text()

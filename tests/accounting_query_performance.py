@@ -106,60 +106,47 @@ def trial_usage_guard_index(cur, guarded, cases, snapshot):
           "exact_projection=true index_rolled_back=true",flush=True)
 
 
-def trial_usage_query_shape(cur, guarded, cases, snapshot):
-    # Candidate only: read the account's rows once, then reuse the same
-    # materialized projection. Preserve the canonical anomaly predicate,
-    # numeric counters, transaction clock, and duplicate identity scope.
-    candidate = """
+def previous_usage_query():
+    # Frozen A02.03F reference from main 6572a802; independent of the API.
+    return """
         SELECT s.upload_bytes, s.download_bytes, s.session_count,
                s.open_sessions, s.stale_sessions, s.anomalous_sessions,
                s.observed_nas_count, s.latest_accounting_at,
-               s.duplicate_candidate_groups
+               d.duplicate_candidate_groups
         FROM public.app_lab_accounts l
+        LEFT JOIN LATERAL public.app_lab_usage_snapshot(l.username) s ON true
         CROSS JOIN LATERAL (
-            WITH rows AS MATERIALIZED (
-                SELECT a.acctinputoctets, a.acctoutputoctets,
-                       a.acctstarttime, a.acctupdatetime, a.acctstoptime,
-                       a.nasipaddress, a.acctsessionid,
-                       public.app_accounting_row_anomalous(a) AS anomalous
+            SELECT count(*)::bigint AS duplicate_candidate_groups
+            FROM (
+                SELECT a.nasipaddress, a.acctsessionid, a.acctstarttime
                 FROM public.radacct a
                 WHERE a.username=l.username
-            ), totals AS (
-                SELECT COALESCE(SUM(GREATEST(COALESCE(acctinputoctets,0),0)::numeric),0) AS upload_bytes,
-                       COALESCE(SUM(GREATEST(COALESCE(acctoutputoctets,0),0)::numeric),0) AS download_bytes,
-                       COUNT(*)::bigint AS session_count,
-                       COUNT(*) FILTER (WHERE acctstoptime IS NULL)::bigint AS open_sessions,
-                       COUNT(*) FILTER (WHERE acctstoptime IS NULL
-                           AND COALESCE(acctupdatetime,acctstarttime) < now()-interval '10 minutes')::bigint AS stale_sessions,
-                       COUNT(*) FILTER (WHERE anomalous)::bigint AS anomalous_sessions,
-                       COUNT(DISTINCT nasipaddress)::bigint AS observed_nas_count,
-                       MAX(COALESCE(acctstoptime,acctupdatetime,acctstarttime))::timestamptz AS latest_accounting_at
-                FROM rows
-            ), duplicates AS (
-                SELECT COUNT(*)::bigint AS duplicate_candidate_groups
-                FROM (
-                    SELECT nasipaddress,acctsessionid,acctstarttime
-                    FROM rows
-                    WHERE nasipaddress IS NOT NULL
-                      AND acctsessionid IS NOT NULL AND acctsessionid <> ''
-                      AND acctstarttime IS NOT NULL
-                    GROUP BY nasipaddress,acctsessionid,acctstarttime
-                    HAVING COUNT(*) > 1
-                ) groups
-            )
-            SELECT totals.*,duplicates.duplicate_candidate_groups
-            FROM totals CROSS JOIN duplicates
-        ) s
+                  AND a.nasipaddress IS NOT NULL
+                  AND a.acctsessionid IS NOT NULL AND a.acctsessionid <> ''
+                  AND a.acctstarttime IS NOT NULL
+                GROUP BY a.nasipaddress, a.acctsessionid, a.acctstarttime
+                HAVING count(*) > 1
+            ) candidates
+        ) d
         WHERE l.username=%(user)s
     """
+
+
+def trial_usage_query_shape(cur, guarded, cases, snapshot):
+    # Compare the frozen previous guard against the actual C# API SQL,
+    # not a second handwritten copy of the optimized query.
+    candidate = actual_usage_query()
+    previous = previous_usage_query()
+    assert guarded == candidate
+    assert "WITH rows AS MATERIALIZED" in candidate
     for label,user,expected in cases:
         params={"user":user}
-        before=sample(cur,guarded,params,label,"shape-current")
+        before=sample(cur,previous,params,label,"shape-current")
         after=sample(cur,candidate,params,label,"shape-materialized")
-        repeat=sample(cur,guarded,params,label,"shape-current-repeat")
+        repeat=sample(cur,previous,params,label,"shape-current-repeat")
         assert before==after==repeat==expected, f"Query shape changed exact usage result: {label}"
     print(f"PERF USAGE SHAPE TRIAL PASS snapshot={snapshot} cases={len(cases)} "
-          "exact_projection=true production_query_unchanged=true",flush=True)
+          "exact_projection=true actual_api_query=true",flush=True)
 
 
 def compare_usage_guard(cur):
@@ -189,7 +176,7 @@ def compare_usage_guard(cur):
             assert len(before)==len(after)==1,label
             assert after[0][:8]==before[0] and after[0][8]==0,label
         clean_results.append((label,user,after))
-    trial_usage_guard_index(cur,guarded,clean_results,"clean")
+    trial_usage_guard_index(cur,previous_usage_query(),clean_results,"clean")
     trial_usage_query_shape(cur,guarded,clean_results,"clean")
 
     # Add 100 known duplicate candidates for ONE heavy account, in the
@@ -231,7 +218,7 @@ def compare_usage_guard(cur):
     assert after[0][:3]==raw,"Raw counters do not match stored rows"
     assert up>0 and down>0
     duplicate_results=[("usage-guard-100-duplicates",params["user"],after), *clean_results[1:]]
-    trial_usage_guard_index(cur,guarded,duplicate_results,"duplicates")
+    trial_usage_guard_index(cur,previous_usage_query(),duplicate_results,"duplicates")
     trial_usage_query_shape(cur,guarded,duplicate_results,"duplicates")
     print("PERF USAGE GUARD PASS base_rows=100000 duplicate_rows=100 candidate_groups=100 controls=2 raw_totals_preserved=true",flush=True)
 
