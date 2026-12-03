@@ -38,7 +38,7 @@ curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" "$API/lab-accounts/$username/usage" |
 import json,sys
 r=json.load(sys.stdin)
 assert r["username"] == sys.argv[1], r
-for key in ("uploadBytes","downloadBytes","totalBytes","sessions","openSessions","staleSessions","anomalousSessions","observedNas"):
+for key in ("uploadBytes","downloadBytes","totalBytes","sessions","openSessions","staleSessions","anomalousSessions","observedNas","duplicateCandidateGroups"):
     assert r[key] == 0, (key,r)
 assert r["latestAccountingAt"] is None, r
 assert r["reportIsFinal"] is False and r["billingVerified"] is False and r["quotaEnforced"] is False, r
@@ -72,6 +72,7 @@ assert int(r["totalBytes"]) == up+down, r
 assert r["sessions"]==2 and r["observedNas"]==2, r
 assert r["openSessions"]==active and r["staleSessions"]==0, r
 assert r["anomalousSessions"]==anomalies, r
+assert r["duplicateCandidateGroups"]==0, r
 assert r["reportIsFinal"] == bool(final), r
 assert r["billingVerified"] is False and r["quotaEnforced"] is False, r
 ' "$expected_up" "$expected_down" "$expected_open" "$expected_anomalies" "$expected_final"
@@ -117,6 +118,39 @@ UPDATE radacct SET acctinputoctets=0, acctoutputoctets=0
  WHERE username=:'username' AND acctsessionid='acct-2';
 SQL
 verify 0 1000 3000 0 1
+
+# Same owner/NAS/session ID and exact start is a candidate, not proof.
+# Controls with another NAS or another start must remain separate.
+docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL'
+INSERT INTO radacct
+ (acctsessionid, acctuniqueid, username, nasipaddress, acctstarttime, acctupdatetime,
+  acctstoptime, acctinputoctets, acctoutputoctets)
+SELECT a.acctsessionid, md5(:'username' || f.suffix), a.username,
+ CASE WHEN f.suffix='-other-nas-control' THEN '10.255.70.11'::inet ELSE a.nasipaddress END,
+ a.acctstarttime + f.shift, a.acctupdatetime + f.shift, a.acctstoptime + f.shift, f.up, f.down
+FROM radacct a CROSS JOIN (VALUES
+ ('-duplicate-candidate', interval '0 seconds', 1000, 3000),
+ ('-other-start-control', interval '1 second', 1, 2),
+ ('-other-nas-control', interval '0 seconds', 3, 4)
+) f(suffix,shift,up,down)
+WHERE a.username=:'username' AND a.acctuniqueid=md5(:'username' || '-nas1');
+SQL
+curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" "$API/lab-accounts/$username/usage" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+assert r["sessions"]==5 and r["openSessions"]==0 and r["anomalousSessions"]==0, r
+assert r["observedNas"]==2 and r["duplicateCandidateGroups"]==1, r
+assert r["uploadBytes"]==2004 and r["downloadBytes"]==6006 and r["totalBytes"]==8010, r
+assert r["reportIsFinal"] is False and r["billingVerified"] is False and r["quotaEnforced"] is False, r
+assert "تكرارها" in r["warning"], r
+'
+docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL'
+DELETE FROM radacct WHERE username=:'username' AND acctuniqueid IN
+ (md5(:'username' || '-duplicate-candidate'), md5(:'username' || '-other-start-control'),
+  md5(:'username' || '-other-nas-control'));
+SQL
+verify 0 1000 3000 0 1
+echo 'ACCOUNTING_DUPLICATE_CANDIDATE_REPORT_PASS groups=1 controls=2 raw_totals_preserved=true billing_ready=false'
 
 code=$(curl -sS -o /dev/null -w '%{http_code}' "$API/lab-accounts/$username/usage")
 [[ "$code" == 401 ]] || { echo 'Accounting endpoint missing auth' >&2; exit 1; }

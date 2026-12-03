@@ -30,8 +30,10 @@ export function buildUsageViewSnapshot(username, result) {
     openSessions: displayCount(result.openSessions),
     staleSessions: displayCount(result.staleSessions),
     anomalousSessions: displayCount(result.anomalousSessions),
+    duplicateCandidateGroups: displayCount(result.duplicateCandidateGroups),
     observedNas: displayCount(result.observedNas),
-    finality: result.reportIsFinal === true ? 'مغلق شكليا' : 'غير نهائي',
+    finality: result.reportIsFinal === true && displayCount(result.duplicateCandidateGroups) === '0'
+      ? 'مغلق شكليا' : 'غير نهائي',
     warning: typeof result.warning === 'string' && result.warning.trim()
       ? result.warning : 'النتيجة استرشادية ولا تُستخدم لحساب الرصيد.',
     scope: 'lab-accounting-estimate',

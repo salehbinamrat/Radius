@@ -4,8 +4,8 @@ using Xunit;
 public sealed class LabUsageTests
 {
     private static LabUsageReport Report(decimal up, decimal down, long sessions, long active = 0,
-        long stale = 0, long anomalies = 0) =>
-        new("lab_123456789abc", up, down, sessions, active, stale, anomalies, 2, DateTime.UtcNow);
+        long stale = 0, long anomalies = 0, long duplicateGroups = 0) =>
+        new("lab_123456789abc", up, down, sessions, active, stale, anomalies, 2, DateTime.UtcNow, duplicateGroups);
 
     [Fact]
     public void TotalIsUploadPlusDownload() =>
@@ -22,6 +22,16 @@ public sealed class LabUsageTests
     [InlineData(1, 0, 0, 1)]
     public void MissingOpenStaleAndAnomalousCannotBeFinal(long sessions, long open, long stale, long anomaly) =>
         Assert.False(Report(10, 20, sessions, open, stale, anomaly).IsClosedAndUnanomalous);
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void PotentialDuplicateGroupsPreventFinalityButPreserveRawCounters(long duplicateGroups)
+    {
+        var report = Report(600, 1200, 2, duplicateGroups: duplicateGroups);
+        Assert.False(report.IsClosedAndUnanomalous);
+        Assert.Equal(1800m, report.TotalBytes);
+    }
 
     [Fact]
     public void OverflowFailsRatherThanWrapping() =>
