@@ -198,6 +198,20 @@ check_outage_snapshot "$outage_before"
   echo 'OUTAGE_ACCOUNTING_UNSAFE_ACK: response without durable accounting' >&2; exit 1;
 }
 echo 'OUTAGE_ACCOUNTING_NO_FALSE_ACK_PASS packets=3 prior_snapshot_preserved=true'
+# Replay the previously missing Start from two independently dispatched lab
+# clients before any sequential replay can create the row. Require both replies.
+wire "$session_prefix-outage-start" Start 70 0 0 0 &
+first_start=$!
+wire "$session_prefix-outage-start" Start 70 0 0 0 &
+second_start=$!
+start_failed=0
+for start_pid in "$first_start" "$second_start"; do
+  if ! wait "$start_pid"; then start_failed=1; fi
+done
+(( start_failed == 0 )) || { echo 'OUTAGE_ACCOUNTING_CONCURRENT_START_NO_REPLY' >&2; exit 1; }
+check_outage_snapshot $'outage-interim|10|40|NULL|30|10|20\noutage-start|70|70|NULL|0|0|0\noutage-stop|10|40|NULL|30|10|20'
+echo 'OUTAGE_ACCOUNTING_CONCURRENT_START_PASS replies=2 exact_snapshot=true'
+
 # Simulate explicit NAS retransmission; not automatic server buffering.
 for replay in 1 2; do
   wire "$session_prefix-outage-start" Start 70 0 0 0
