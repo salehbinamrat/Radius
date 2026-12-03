@@ -74,6 +74,23 @@ class RadiusSqlRecoveryChecks(unittest.TestCase):
         self.assertEqual(section.count(markers[0]), 2)
         self.assertIn('for start_pid in "$first_start" "$second_start"', section)
 
+    def test_concurrent_stop_and_stale_interim_settle_to_exact_closed_row(self):
+        source = SCRIPT.read_text()
+        section = source.split("OUTAGE_ACCOUNTING_CONCURRENT_START_PASS", 1)[1].split(
+            "for replay in 1 2", 1)[0]
+        markers = ('wire "$session_prefix-outage-stop" Stop 90 80 300 600 &',
+                   'wire "$session_prefix-outage-stop" Interim-Update 20 10 4 8 &',
+                   'wait "$settle_pid"', 'OUTAGE_ACCOUNTING_CONCURRENT_SETTLE_NO_REPLY',
+                   'check_outage_snapshot', 'outage-stop|10|90|90|80|300|600',
+                   'OUTAGE_ACCOUNTING_CONCURRENT_SETTLE_PASS')
+        for marker in markers:
+            self.assertIn(marker, section)
+        positions = [section.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('for settle_pid in "$stop_replay" "$stale_interim"', section)
+        self.assertIn('outage-interim|10|40|NULL|30|10|20', section)
+        self.assertIn('outage-start|70|70|NULL|0|0|0', section)
+
 
 if __name__ == "__main__":
     unittest.main()
