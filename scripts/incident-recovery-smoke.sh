@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Destructive to availability ONLY inside the disposable GitHub Actions lab.
+set +x
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ "${CI:-}" == true && "${GITHUB_ACTIONS:-}" == true && "${LAB_INCIDENT_FAILURE_ACK:-}" == isolated-ci ]] || {
@@ -11,9 +12,24 @@ set -a; source .env; set +a
 umask 077
 netrc=$(mktemp)
 stopped=0
+owned_fixture=0
+recovery_user=""
 cleanup() {
-  if (( stopped )); then docker compose start db >/dev/null || true; fi
+  local rc=$?
+  trap - EXIT
+  if (( stopped )); then docker compose start db >/dev/null || rc=1; fi
+  if (( owned_fixture )); then
+    if ! recovery_sql <<'SQL' >/dev/null
+BEGIN;
+DELETE FROM radacct WHERE username=:'username';
+DELETE FROM radpostauth WHERE username=:'username';
+DELETE FROM radcheck WHERE username=:'username';
+COMMIT;
+SQL
+    then echo 'Recovery synthetic fixture cleanup failed' >&2; rc=1; fi
+  fi
   rm -f -- "$netrc"
+  exit "$rc"
 }
 trap cleanup EXIT
 printf 'machine 127.0.0.1 login %s password %s\n' "$ADMIN_USER" "$ADMIN_PASSWORD" > "$netrc"
@@ -52,7 +68,59 @@ wait_archive() {
   echo "Incident acceptance timed out: $mode" >&2
   return 1
 }
+# A separate synthetic identity exercises the real SQL-backed PAP and
+# accounting paths, not just Status-Server. No existing account is modified.
+source scripts/lab-radius-pap.sh
+recovery_user="lab_$(openssl rand -hex 6)"
+recovery_pass=$(openssl rand -hex 24)
+session_prefix="recovery_$(openssl rand -hex 8)"
+[[ "$recovery_user" =~ ^lab_[a-f0-9]{12}$ && "$recovery_pass" =~ ^[a-f0-9]{48}$ &&
+   "$session_prefix" =~ ^recovery_[a-f0-9]{16}$ ]]
+recovery_sql() {
+  docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -U radius -d radius \
+    -v username="$recovery_user" -v prior="$session_prefix-prior" -v prefix="$session_prefix"
+}
+identity() {
+  local cid
+  cid=$(docker compose ps -q radius)
+  [[ "$cid" =~ ^[a-f0-9]{12,64}$ ]] || return 1
+  docker inspect --format '{{.Id}}|{{.State.StartedAt}}|{{.RestartCount}}' "$cid"
+}
+wire() {
+  local sid="$1" stage="$2" offset="$3" duration="$4" up="$5" down="$6"
+  {
+    printf 'User-Name = "%s"\nAcct-Session-Id = "%s"\n' "$recovery_user" "$sid"
+    printf 'NAS-IP-Address = 192.0.2.245\nNAS-Port = 9\n'
+    printf 'Acct-Status-Type = %s\nEvent-Timestamp = %s\n' "$stage" "$((base+offset))"
+    printf 'Acct-Session-Time = %s\nAcct-Input-Octets = %s\nAcct-Output-Octets = %s\n' "$duration" "$up" "$down"
+  } | lab_radius_accounting
+}
 wait_archive healthy >/dev/null
+[[ "$(recovery_sql <<'SQL'
+SELECT (SELECT count(*) FROM radcheck WHERE username=:'username')
+     + (SELECT count(*) FROM radacct WHERE username=:'username')
+     + (SELECT count(*) FROM radpostauth WHERE username=:'username')
+     + (SELECT count(*) FROM app_lab_accounts WHERE username=:'username');
+SQL
+)" == 0 ]] || { echo 'Recovery identity already in use' >&2; exit 1; }
+# Synthetic random password travels over stdin, never an external argv.
+printf "INSERT INTO radcheck(username,attribute,op,value) VALUES (:'username','Cleartext-Password',':=','%s');\n" "$recovery_pass" |
+  recovery_sql >/dev/null 2>&1 || { echo 'Recovery synthetic credential insert failed' >&2; exit 1; }
+owned_fixture=1
+radius_before=$(identity)
+base=$(($(date +%s)-900))
+lab_radius_pap "$recovery_user" "$recovery_pass" Access-Accept
+lab_radius_pap "$recovery_user" INVALID_PASSWORD Access-Reject
+wire "$session_prefix-prior" Start 0 0 0 0
+wire "$session_prefix-prior" Interim-Update 60 60 100 200
+[[ "$(recovery_sql <<'SQL'
+SELECT count(*)::text || '|' || count(*) FILTER (
+  WHERE acctsessionid=:'prior' AND acctstoptime IS NULL
+  AND acctinputoctets=100 AND acctoutputoctets=200 AND acctsessiontime=60)::text
+FROM radacct WHERE username=:'username';
+SQL
+)" == '1|1' ]] || { echo 'Pre-outage accounting fixture differs' >&2; exit 1; }
+echo 'RADIUS_SQL_PRE_OUTAGE_PASS pap=2 open_sessions=1'
 stopped=1
 docker compose stop db >/dev/null
 incident=$(wait_archive open)
@@ -70,10 +138,62 @@ wait_archive closed "$incident" >/dev/null
 stopped=0
 echo 'Isolated PostgreSQL confirmed incident, stable identity after API restart, and confirmed recovery PASS'
 
+# First prove recovery WITHOUT a daemon/container restart. No retry of a
+# failed wire packet is allowed to conceal a lost response. The readiness
+# archive above is a bounded prerequisite, not evidence of RADIUS SQL recovery.
+[[ "$(identity)" == "$radius_before" ]] || { echo 'RADIUS restarted during outage' >&2; exit 1; }
+lab_radius_pap "$recovery_user" "$recovery_pass" Access-Accept || { echo 'RADIUS_SQL_AUTOMATIC_RECOVERY_FAIL PAP acceptance' >&2; exit 1; }
+lab_radius_pap "$recovery_user" INVALID_PASSWORD Access-Reject || { echo 'RADIUS_SQL_AUTOMATIC_RECOVERY_FAIL PAP rejection' >&2; exit 1; }
+wire "$session_prefix-prior" Interim-Update 120 120 200 400 || { echo 'RADIUS_SQL_AUTOMATIC_RECOVERY_FAIL existing session update' >&2; exit 1; }
+wire "$session_prefix-prior" Stop 180 180 300 600 || { echo 'RADIUS_SQL_AUTOMATIC_RECOVERY_FAIL existing session stop' >&2; exit 1; }
+# Four independent workers, two complete sessions per worker. Exact SQL
+# snapshots below detect missing writes, duplicate rows, or lost updates.
+recovery_worker() {
+  local worker="$1" j sid
+  for j in 1 2; do
+    sid="$session_prefix-$worker-$j"
+    lab_radius_pap "$recovery_user" "$recovery_pass" Access-Accept || return 1
+    wire "$sid" Start 240 0 0 0 || return 1
+    wire "$sid" Interim-Update 300 60 100 200 || return 1
+    wire "$sid" Stop 360 120 200 400 || return 1
+  done
+}
+pids=()
+for worker in 1 2 3 4; do
+  recovery_worker "$worker" &
+  pids+=("$!")
+done
+worker_failed=0
+for pid in "${pids[@]}"; do
+  if ! wait "$pid"; then worker_failed=1; fi
+done
+(( worker_failed == 0 )) || { echo 'RADIUS_SQL_AUTOMATIC_RECOVERY_FAIL concurrent wire request' >&2; exit 1; }
+[[ "$(identity)" == "$radius_before" ]] || { echo 'RADIUS restarted during recovery probe' >&2; exit 1; }
+result=$(recovery_sql <<'SQL'
+SELECT count(*)::text || '|' || count(DISTINCT acctuniqueid)::text || '|' ||
+ count(*) FILTER (WHERE acctsessionid=:'prior' AND acctstoptime IS NOT NULL
+  AND acctinputoctets=300 AND acctoutputoctets=600 AND acctsessiontime=180)::text || '|' ||
+ count(*) FILTER (WHERE acctsessionid IN (
+    SELECT :'prefix'||'-'||w||'-'||j FROM generate_series(1,4) w CROSS JOIN generate_series(1,2) j
+  ) AND acctstoptime IS NOT NULL
+  AND acctinputoctets=200 AND acctoutputoctets=400 AND acctsessiontime=120)::text || '|' ||
+ sum(acctinputoctets)::text || '|' || sum(acctoutputoctets)::text
+FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.245'::inet;
+SQL
+)
+[[ "$result" == '9|9|1|8|1900|3800' ]] || { echo 'RADIUS_SQL_AUTOMATIC_RECOVERY_FAIL stored counters or scope differ' >&2; exit 1; }
+[[ "$(recovery_sql <<'SQL'
+SELECT count(*) FROM radacct WHERE username=:'username';
+SQL
+)" == 9 ]] || { echo 'Recovery session count differs' >&2; exit 1; }
+echo 'RADIUS_SQL_AUTOMATIC_RECOVERY_PASS same_container=true workers=4 closed_sessions=9 pap_after=10 exact_counters=true all_pool_sockets_proven=false'
+
+
 # This test deliberately kills PostgreSQL connections. API readiness does not
 # prove every FreeRADIUS SQL pool socket has recovered. Run 47088626015
 # recorded SQLSTATE 57P01 and a later valid accounting request with NO_REPLY.
-# Reinitialize the RADIUS pool in this disposable CI stack before unrelated
+# After the independent strict automatic-recovery gate, reinitialize the
+# RADIUS pool in this disposable CI stack before unrelated
 # strict accounting tests. This is explicit coordinated lab recovery, NOT
 # evidence of automatic RADIUS recovery and NOT a production restart policy.
 docker compose restart radius >/dev/null
