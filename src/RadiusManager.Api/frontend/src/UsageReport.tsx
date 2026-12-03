@@ -9,6 +9,7 @@ type UsageSnapshot = {
   openSessions: string;
   staleSessions: string;
   anomalousSessions: string;
+  duplicateCandidateGroups: string;
   observedNas: string;
   finality: string;
   warning: string;
@@ -84,6 +85,7 @@ export function UsageReport() {
       <Metric title="المفتوحة" value={report.openSessions} />
       <Metric title="القديمة" value={report.staleSessions} />
       <Metric title="سجلات غير سليمة" value={report.anomalousSessions} />
+      <Metric title="مجموعات محتملة التكرار" value={report.duplicateCandidateGroups} />
       <Metric title="عناوين NAS المرصودة" value={report.observedNas} />
       <Metric title="حالة السجل" value={report.finality} />
     </div>
