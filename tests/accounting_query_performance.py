@@ -60,6 +60,81 @@ def actual_session_query():
         raise RuntimeError("Session query source missing")
     return match.group(1).replace("@user","%(user)s").replace("@state","%(state)s").replace("@stale_before","%(stale_before)s")
 
+def actual_usage_query():
+    source=Path("/opt/radius/LabUsageEndpoints.cs").read_text()
+    matches=re.findall(r'const string sql\s*=\s*"""(.*?)"""\s*;',source,re.S)
+    if len(matches)!=1 or matches[0].count("@name")!=1:
+        raise RuntimeError("Usage query source missing or ambiguous")
+    return matches[0].replace("@name","%(user)s")
+
+
+def compare_usage_guard(cur):
+    # Both reads run on the exact same snapshot with the migrated indexes.
+    # The baseline is the pre-guard projection, with the same account boundary.
+    legacy="""
+        SELECT s.upload_bytes, s.download_bytes, s.session_count,
+               s.open_sessions, s.stale_sessions, s.anomalous_sessions,
+               s.observed_nas_count, s.latest_accounting_at
+        FROM public.app_lab_accounts l
+        LEFT JOIN LATERAL public.app_lab_usage_snapshot(l.username) s ON true
+        WHERE l.username=%(user)s
+    """
+    guarded=actual_usage_query()
+    cases=(("usage-guard-heavy","lab_000000000000"),
+           ("usage-guard-typical","lab_000000000001"),
+           ("usage-guard-foreign","lab_0000000004e1"),
+           ("usage-guard-missing","lab_ffffffffffff"))
+    for label,user in cases:
+        params={"user":user}
+        before=sample(cur,legacy,params,label,"pre-guard")
+        after=sample(cur,guarded,params,label,"with-guard")
+        if label.endswith(("foreign","missing")):
+            assert before==after==[],label
+        else:
+            assert len(before)==len(after)==1,label
+            assert after[0][:8]==before[0] and after[0][8]==0,label
+
+    # Add 100 known duplicate candidates for ONE heavy account, in the
+    # existing disposable transaction. Source rows have unique session IDs.
+    # The raw aggregate must retain all bytes; no heuristic deduplication.
+    cur.execute("""
+        WITH source AS (
+            SELECT * FROM public.radacct
+            WHERE username='lab_000000000000'
+              AND acctstoptime IS NOT NULL AND acctstarttime IS NOT NULL
+              AND acctinputoctets >= 0 AND acctoutputoctets >= 0
+            ORDER BY radacctid LIMIT 100
+        ), inserted AS (
+            INSERT INTO public.radacct(acctsessionid,acctuniqueid,username,nasipaddress,
+                acctstarttime,acctupdatetime,acctstoptime,acctinputoctets,acctoutputoctets)
+            SELECT acctsessionid,md5('guard-duplicate-'||acctuniqueid),username,nasipaddress,
+                acctstarttime,acctupdatetime,acctstoptime,acctinputoctets,acctoutputoctets
+            FROM source RETURNING acctinputoctets,acctoutputoctets
+        )
+        SELECT count(*),sum(acctinputoctets),sum(acctoutputoctets) FROM inserted
+    """)
+    count,up,down=cur.fetchone()
+    assert count==100,"Duplicate fixture row count"
+    cur.execute("ANALYZE radacct")
+    params={"user":"lab_000000000000"}
+    cur.execute("SELECT count(*) FROM radacct")
+    assert cur.fetchone()==(100100,),"Unexpected duplicate fixture population"
+    before=sample(cur,legacy,params,"usage-guard-100-duplicates","pre-guard")
+    after=sample(cur,guarded,params,"usage-guard-100-duplicates","with-guard")
+    assert len(before)==len(after)==1
+    assert after[0][:8]==before[0] and after[0][8]==100,"Duplicate candidate count or raw projection changed"
+    cur.execute("""
+        SELECT COALESCE(sum(GREATEST(COALESCE(acctinputoctets,0),0)::numeric),0),
+               COALESCE(sum(GREATEST(COALESCE(acctoutputoctets,0),0)::numeric),0),
+               count(*)
+        FROM public.radacct WHERE username=%(user)s
+    """,params)
+    raw=cur.fetchone()
+    assert after[0][:3]==raw,"Raw counters do not match stored rows"
+    assert up>0 and down>0
+    print("PERF USAGE GUARD PASS base_rows=100000 duplicate_rows=100 candidate_groups=100 controls=2 raw_totals_preserved=true",flush=True)
+
+
 def indexes(plan):
     result=[]
     if "Index Name" in plan: result.append(plan["Index Name"])
@@ -237,6 +312,7 @@ def main():
                 WHERE relname IN ('idx_perf_session_recent','idx_perf_session_user_recent') ORDER BY relname""")
             for name,size in cur.fetchall():
                 print(f"PERF INDEX {name} bytes={size}",flush=True)
+            compare_usage_guard(cur)
         # Everything, including candidate indexes and data, is rolled back.
         conn.rollback()
         print("PERF exact query results and lab isolation preserved; no production index applied")

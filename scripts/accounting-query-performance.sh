@@ -31,5 +31,6 @@ docker compose run --rm --no-deps -e MIGRATION_DB_NAME="$db" \
   -e CI=true -e RADIUS_PERF_TEST_ACK=isolated-ci \
   -v "$PWD/tests/accounting_query_performance.py:/opt/radius/accounting-query-performance.py:ro" \
   -v "$PWD/src/RadiusManager.Api/LabSessionEndpoints.cs:/opt/radius/LabSessionEndpoints.cs:ro" \
+  -v "$PWD/src/RadiusManager.Api/LabUsageEndpoints.cs:/opt/radius/LabUsageEndpoints.cs:ro" \
   --entrypoint python3 schema-init /opt/radius/accounting-query-performance.py
 echo 'Accounting query comparison completed; disposable DB removed on exit'
