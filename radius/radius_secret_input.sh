@@ -15,7 +15,9 @@ load_hex() {
     # Bash strings discard NUL bytes; inspect bounded raw bytes before decoding.
     # A path can change after -f. Bound the open AND read, then check the
     # actual opened descriptor before consuming bytes (Linux /proc).
-    raw=$(timeout -k 1s 2s bash -c '
+    # Give a loaded host a bounded scheduling margin; never retry or accept
+    # a failed read. The hard kill still bounds a stuck open/read.
+    raw=$(timeout -k 1s 5s bash -c '
       exec 3<"$1"
       [[ -f /proc/self/fd/3 ]] || exit 1
       exec od -An -v -tx1 -N 51 <&3

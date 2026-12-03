@@ -55,7 +55,7 @@ class RadiusSecretInputChecks(unittest.TestCase):
     def assert_shell_parity(self, script, name, env):
         result = subprocess.run(["bash", str(script), name],
                                 env={"PATH": os.environ["PATH"], **env},
-                                capture_output=True, timeout=5)
+                                capture_output=True, timeout=10)
         try:
             expected = module.load_hex(name, env)
         except RuntimeError:
@@ -91,11 +91,40 @@ class RadiusSecretInputChecks(unittest.TestCase):
                             result = subprocess.run(
                                 [*reader, name], env={"PATH": os.environ["PATH"],
                                                        name + "_FILE": str(path)},
-                                capture_output=True, timeout=5)
+                                capture_output=True, timeout=10)
                             self.assertEqual(result.returncode, 0 if valid else 1)
                             self.assertEqual(result.stdout, b"a" * 48 + b"\n" if valid else b"")
                             self.assertEqual(result.stderr, b"" if valid else
                                              b"RADIUS secret or configuration input rejected\n")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux descriptor fixture")
+    def test_shell_accepts_valid_slow_regular_read_within_bounded_deadline(self):
+        # Synthetic scheduling/I/O delay exceeding the previous two-second
+        # deadline. Never log input bytes or replace the production reader.
+        real_od = shutil.which("od")
+        self.assertIsNotNone(real_od)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "bin"
+            tools.mkdir()
+            wrapper = tools / "od"
+            wrapper.write_text("""#!/bin/bash
+set -euo pipefail
+sleep 2.2
+exec "$REAL_OD" "$@"
+""")
+            wrapper.chmod(0o700)
+            file = root / "secret"
+            file.write_bytes(b"a" * 48 + b"\r\n")
+            result = subprocess.run(
+                ["bash", str(ROOT / "radius/radius_secret_input.sh"), "DB_PASSWORD"],
+                env={"PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                     "REAL_OD": real_od, "DB_PASSWORD_FILE": str(file)},
+                capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"a" * 48 + b"\n")
+            self.assertEqual(result.stderr, b"")
+        self.assertIn("timeout -k 1s 5s", (ROOT / "radius/radius_secret_input.sh").read_text())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux descriptor fixture")
     def test_shell_rejects_file_replaced_after_regular_file_check(self):
@@ -140,7 +169,7 @@ exec "$REAL_TIMEOUT" "$@"
                                  "REAL_TIMEOUT": real_timeout, "FIXTURE_PATH": str(file),
                                  "FIXTURE_REPLACEMENT": str(replacement),
                                  "FIXTURE_MARKER": str(marker), name + "_FILE": str(file)},
-                            capture_output=True, timeout=6)
+                            capture_output=True, timeout=10)
                         self.assertTrue(marker.is_file(), "replacement must have occurred")
                         self.assertEqual(result.returncode, 1)
                         self.assertEqual(result.stdout, b"")
