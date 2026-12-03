@@ -35,9 +35,32 @@ class RadiusSqlRecoveryChecks(unittest.TestCase):
                        "'9|9|1|8|1900|3800'", "all_pool_sockets_proven=false",
                        "lab_radius_accounting", "RADIUS_SQL_AUTOMATIC_RECOVERY_FAIL"):
             self.assertIn(marker, source)
-        self.assertNotIn("lab_radius_accounting_observe", source)
+        self.assertEqual(source.count("lab_radius_accounting_observe"), 1)
+        observation = source.split("outage_observe() {", 1)[1].split("outage_snapshot() {", 1)[0]
+        self.assertIn("(( stopped == 1 )) && db_is_stopped", observation)
+        self.assertIn("LAB_ACCOUNTING_ORDER_ACK=isolated-ci lab_radius_accounting_observe", observation)
+        self.assertIn("db_is_stopped || return 1", observation)
+        self.assertIn('wire_packet "$@" | lab_radius_accounting', source)
         self.assertIn("run: bash scripts/incident-recovery-smoke.sh",
                       (ROOT / ".github/workflows/ci.yml").read_text())
+
+
+    def test_outage_replay_requires_exact_state_and_authenticated_replies(self):
+        source = SCRIPT.read_text()
+        for marker in ("OUTAGE_ACCOUNTING_OBSERVED", "OUTAGE_ACCOUNTING_UNSAFE_ACK",
+                       "NO_REPLY/NO_REPLY/NO_REPLY", "check_outage_snapshot",
+                       "OUTAGE_ACCOUNTING_NO_FALSE_ACK_PASS", "for replay in 1 2",
+                       "'3|3|500|1000'", "OUTAGE_ACCOUNTING_REPLAY_PASS",
+                       "nas_replay_simulated=true", "server_buffering_verified=false",
+                       "billing_ready=false", "false|exited"):
+            self.assertIn(marker, source)
+        markers = ("db_before=$(docker compose ps -q db)", "docker compose stop db",
+                   "outage_start=$(outage_observe", "outage_stop=$(outage_observe",
+                   'wait_archive closed "$incident"', "OUTAGE_ACCOUNTING_NO_FALSE_ACK_PASS",
+                   "for replay in 1 2", "OUTAGE_ACCOUNTING_REPLAY_PASS",
+                   "RADIUS_SQL_AUTOMATIC_RECOVERY_PASS", "docker compose restart radius")
+        positions = [source.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
 
 
 if __name__ == "__main__":
