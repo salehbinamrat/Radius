@@ -62,6 +62,18 @@ class RadiusSqlRecoveryChecks(unittest.TestCase):
         positions = [source.index(marker) for marker in markers]
         self.assertEqual(positions, sorted(positions))
 
+    def test_first_replay_concurrent_starts_require_both_replies_before_snapshot(self):
+        source = SCRIPT.read_text()
+        section = source.split("OUTAGE_ACCOUNTING_NO_FALSE_ACK_PASS", 1)[1].split(
+            "for replay in 1 2", 1)[0]
+        markers = ('wire "$session_prefix-outage-start" Start 70 0 0 0 &',
+                   'wait "$start_pid"', 'OUTAGE_ACCOUNTING_CONCURRENT_START_NO_REPLY',
+                   'outage-start|70|70|NULL|0|0|0', 'OUTAGE_ACCOUNTING_CONCURRENT_START_PASS')
+        positions = [section.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(section.count(markers[0]), 2)
+        self.assertIn('for start_pid in "$first_start" "$second_start"', section)
+
 
 if __name__ == "__main__":
     unittest.main()
