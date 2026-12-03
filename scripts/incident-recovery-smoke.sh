@@ -78,7 +78,7 @@ session_prefix="recovery_$(openssl rand -hex 8)"
    "$session_prefix" =~ ^recovery_[a-f0-9]{16}$ ]]
 recovery_sql() {
   docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -U radius -d radius \
-    -v username="$recovery_user" -v prior="$session_prefix-prior" -v prefix="$session_prefix"
+    -v username="$recovery_user" -v prior="$session_prefix-prior" -v prefix="$session_prefix" -v base="${base:-0}"
 }
 identity() {
   local cid
@@ -86,14 +86,47 @@ identity() {
   [[ "$cid" =~ ^[a-f0-9]{12,64}$ ]] || return 1
   docker inspect --format '{{.Id}}|{{.State.StartedAt}}|{{.RestartCount}}' "$cid"
 }
-wire() {
+wire_packet() {
   local sid="$1" stage="$2" offset="$3" duration="$4" up="$5" down="$6"
   {
     printf 'User-Name = "%s"\nAcct-Session-Id = "%s"\n' "$recovery_user" "$sid"
     printf 'NAS-IP-Address = 192.0.2.245\nNAS-Port = 9\n'
     printf 'Acct-Status-Type = %s\nEvent-Timestamp = %s\n' "$stage" "$((base+offset))"
     printf 'Acct-Session-Time = %s\nAcct-Input-Octets = %s\nAcct-Output-Octets = %s\n' "$duration" "$up" "$down"
-  } | lab_radius_accounting
+  }
+}
+wire() {
+  wire_packet "$@" | lab_radius_accounting
+}
+# Observe only during a verified intentional outage, never in normal acceptance.
+db_is_stopped() {
+  [[ "$(docker inspect --format '{{.State.Running}}|{{.State.Status}}' "$db_before")" == 'false|exited' ]]
+}
+outage_observe() {
+  local outcome
+  (( stopped == 1 )) && db_is_stopped || { echo 'Outage observation outside stopped database' >&2; return 1; }
+  outcome=$(wire_packet "$@" | LAB_ACCOUNTING_ORDER_ACK=isolated-ci lab_radius_accounting_observe) || return 1
+  db_is_stopped || return 1
+  [[ "$outcome" == NO_REPLY || "$outcome" == ACK ]] || return 1
+  printf 'OUTAGE_ACCOUNTING_OBSERVED stage=%s response=%s\n' "$2" "$outcome" >&2
+  printf '%s\n' "$outcome"
+}
+outage_snapshot() {
+  recovery_sql <<'SQL'
+SELECT substring(acctsessionid from length(:'prefix')+2) || '|' ||
+       (EXTRACT(EPOCH FROM acctstarttime)::bigint-:'base'::bigint)::text || '|' ||
+       (EXTRACT(EPOCH FROM acctupdatetime)::bigint-:'base'::bigint)::text || '|' ||
+       COALESCE((EXTRACT(EPOCH FROM acctstoptime)::bigint-:'base'::bigint)::text,'NULL') || '|' ||
+       acctsessiontime::text || '|' || acctinputoctets::text || '|' || acctoutputoctets::text
+FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.245'::inet
+ AND acctsessionid IN (:'prefix'||'-outage-interim',:'prefix'||'-outage-start',:'prefix'||'-outage-stop')
+ORDER BY acctsessionid,acctuniqueid;
+SQL
+}
+check_outage_snapshot() {
+  local actual
+  actual=$(outage_snapshot) || return 1
+  [[ "$actual" == "$1" ]] || { echo 'OUTAGE_ACCOUNTING_SNAPSHOT_MISMATCH' >&2; return 1; }
 }
 wait_archive healthy >/dev/null
 [[ "$(recovery_sql <<'SQL'
@@ -121,11 +154,24 @@ FROM radacct WHERE username=:'username';
 SQL
 )" == '1|1' ]] || { echo 'Pre-outage accounting fixture differs' >&2; exit 1; }
 echo 'RADIUS_SQL_PRE_OUTAGE_PASS pap=2 open_sessions=1'
+# Two open sessions and one not yet started; all identities are synthetic.
+for suffix in outage-interim outage-stop; do
+  wire "$session_prefix-$suffix" Start 10 0 0 0
+  wire "$session_prefix-$suffix" Interim-Update 40 30 10 20
+done
+outage_before=$'outage-interim|10|40|NULL|30|10|20\noutage-stop|10|40|NULL|30|10|20'
+check_outage_snapshot "$outage_before"
+db_before=$(docker compose ps -q db)
+[[ "$db_before" =~ ^[a-f0-9]{12,64}$ ]]
 stopped=1
 docker compose stop db >/dev/null
 incident=$(wait_archive open)
 [[ -n "$incident" ]]
 # Keep PostgreSQL stopped; verify persisted identity through an API process restart.
+# Send exactly once while PostgreSQL is stopped. ACK is adverse evidence.
+outage_start=$(outage_observe "$session_prefix-outage-start" Start 70 0 0 0)
+outage_interim=$(outage_observe "$session_prefix-outage-interim" Interim-Update 80 70 100 200)
+outage_stop=$(outage_observe "$session_prefix-outage-stop" Stop 90 80 300 600)
 docker compose restart api >/dev/null
 wait_archive same "$incident" >/dev/null
 docker compose start db >/dev/null
@@ -146,6 +192,40 @@ lab_radius_pap "$recovery_user" "$recovery_pass" Access-Accept || { echo 'RADIUS
 lab_radius_pap "$recovery_user" INVALID_PASSWORD Access-Reject || { echo 'RADIUS_SQL_AUTOMATIC_RECOVERY_FAIL PAP rejection' >&2; exit 1; }
 wire "$session_prefix-prior" Interim-Update 120 120 200 400 || { echo 'RADIUS_SQL_AUTOMATIC_RECOVERY_FAIL existing session update' >&2; exit 1; }
 wire "$session_prefix-prior" Stop 180 180 300 600 || { echo 'RADIUS_SQL_AUTOMATIC_RECOVERY_FAIL existing session stop' >&2; exit 1; }
+# Check durable state BEFORE the simulated NAS replay.
+check_outage_snapshot "$outage_before"
+[[ "$outage_start/$outage_interim/$outage_stop" == NO_REPLY/NO_REPLY/NO_REPLY ]] || {
+  echo 'OUTAGE_ACCOUNTING_UNSAFE_ACK: response without durable accounting' >&2; exit 1;
+}
+echo 'OUTAGE_ACCOUNTING_NO_FALSE_ACK_PASS packets=3 prior_snapshot_preserved=true'
+# Simulate explicit NAS retransmission; not automatic server buffering.
+for replay in 1 2; do
+  wire "$session_prefix-outage-start" Start 70 0 0 0
+  wire "$session_prefix-outage-interim" Interim-Update 80 70 100 200
+  wire "$session_prefix-outage-stop" Stop 90 80 300 600
+  check_outage_snapshot $'outage-interim|10|80|NULL|70|100|200\noutage-start|70|70|NULL|0|0|0\noutage-stop|10|90|90|80|300|600'
+done
+wire "$session_prefix-outage-interim" Stop 100 90 150 300
+wire "$session_prefix-outage-start" Stop 130 60 50 100
+wire "$session_prefix-outage-stop" Interim-Update 40 30 10 20
+check_outage_snapshot $'outage-interim|10|100|100|90|150|300\noutage-start|70|130|130|60|50|100\noutage-stop|10|90|90|80|300|600'
+outage_totals=$(recovery_sql <<'SQL'
+SELECT count(*)::text || '|' || count(DISTINCT acctuniqueid)::text || '|' ||
+       sum(acctinputoctets)::text || '|' || sum(acctoutputoctets)::text
+FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.245'::inet
+ AND acctsessionid IN (:'prefix'||'-outage-interim',:'prefix'||'-outage-start',:'prefix'||'-outage-stop');
+SQL
+)
+[[ "$outage_totals" == '3|3|500|1000' ]] || { echo 'OUTAGE_ACCOUNTING_REPLAY_TOTALS_FAIL' >&2; exit 1; }
+[[ "$(identity)" == "$radius_before" ]] || { echo 'RADIUS restarted during outage replay' >&2; exit 1; }
+# Remove only verified extra rows; preserve the original nine-session gate.
+recovery_sql <<'SQL' >/dev/null
+DELETE FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.245'::inet
+ AND acctsessionid IN (:'prefix'||'-outage-interim',:'prefix'||'-outage-start',:'prefix'||'-outage-stop');
+SQL
+check_outage_snapshot ''
+echo 'OUTAGE_ACCOUNTING_REPLAY_PASS packets=3 replays=6 closed_sessions=3 exact_counters=true nas_replay_simulated=true server_buffering_verified=false billing_ready=false'
+
 # Four independent workers, two complete sessions per worker. Exact SQL
 # snapshots below detect missing writes, duplicate rows, or lost updates.
 recovery_worker() {
