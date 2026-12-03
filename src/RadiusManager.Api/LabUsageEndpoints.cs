@@ -17,29 +17,49 @@ public static class LabUsageEndpoints
             if (!LabAccountRules.IsLabUsername(username))
                 return Results.BadRequest(new { error = "رقم الكرت التجريبي غير صالح" });
 
-            // One statement, one PostgreSQL MVCC snapshot. The existing STABLE
-            // aggregate must be evaluated only for a registered lab account.
-            // LEFT JOIN distinguishes a missing account from an unavailable report.
+            // One statement, one PostgreSQL MVCC snapshot. Read the registered
+            // account's accounting rows once and reuse the projection for totals
+            // and duplicate candidates. Keep the shared anomaly classifier.
             const string sql = """
                 SELECT s.upload_bytes, s.download_bytes, s.session_count,
                        s.open_sessions, s.stale_sessions, s.anomalous_sessions,
                        s.observed_nas_count, s.latest_accounting_at,
-                       d.duplicate_candidate_groups
+                       s.duplicate_candidate_groups
                 FROM public.app_lab_accounts l
-                LEFT JOIN LATERAL public.app_lab_usage_snapshot(l.username) s ON true
                 CROSS JOIN LATERAL (
-                    SELECT count(*)::bigint AS duplicate_candidate_groups
-                    FROM (
-                        SELECT a.nasipaddress, a.acctsessionid, a.acctstarttime
+                    WITH rows AS MATERIALIZED (
+                        SELECT a.acctinputoctets, a.acctoutputoctets,
+                               a.acctstarttime, a.acctupdatetime, a.acctstoptime,
+                               a.nasipaddress, a.acctsessionid,
+                               public.app_accounting_row_anomalous(a) AS anomalous
                         FROM public.radacct a
                         WHERE a.username=l.username
-                          AND a.nasipaddress IS NOT NULL
-                          AND a.acctsessionid IS NOT NULL AND a.acctsessionid <> ''
-                          AND a.acctstarttime IS NOT NULL
-                        GROUP BY a.nasipaddress, a.acctsessionid, a.acctstarttime
-                        HAVING count(*) > 1
-                    ) candidates
-                ) d
+                    ), totals AS (
+                        SELECT COALESCE(SUM(GREATEST(COALESCE(acctinputoctets,0),0)::numeric),0) AS upload_bytes,
+                               COALESCE(SUM(GREATEST(COALESCE(acctoutputoctets,0),0)::numeric),0) AS download_bytes,
+                               COUNT(*)::bigint AS session_count,
+                               COUNT(*) FILTER (WHERE acctstoptime IS NULL)::bigint AS open_sessions,
+                               COUNT(*) FILTER (WHERE acctstoptime IS NULL
+                                   AND COALESCE(acctupdatetime,acctstarttime) < now()-interval '10 minutes')::bigint AS stale_sessions,
+                               COUNT(*) FILTER (WHERE anomalous)::bigint AS anomalous_sessions,
+                               COUNT(DISTINCT nasipaddress)::bigint AS observed_nas_count,
+                               MAX(COALESCE(acctstoptime,acctupdatetime,acctstarttime))::timestamptz AS latest_accounting_at
+                        FROM rows
+                    ), duplicates AS (
+                        SELECT COUNT(*)::bigint AS duplicate_candidate_groups
+                        FROM (
+                            SELECT nasipaddress,acctsessionid,acctstarttime
+                            FROM rows
+                            WHERE nasipaddress IS NOT NULL
+                              AND acctsessionid IS NOT NULL AND acctsessionid <> ''
+                              AND acctstarttime IS NOT NULL
+                            GROUP BY nasipaddress,acctsessionid,acctstarttime
+                            HAVING COUNT(*) > 1
+                        ) groups
+                    )
+                    SELECT totals.*,duplicates.duplicate_candidate_groups
+                    FROM totals CROSS JOIN duplicates
+                ) s
                 WHERE l.username=@name
                 """;
             await using var cmd = db.CreateCommand(sql);
