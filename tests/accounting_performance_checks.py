@@ -36,6 +36,19 @@ class AccountingPerformanceChecks(unittest.TestCase):
         self.assertLess(source.index("            compare_usage_guard(cur)"),
                         source.index("        conn.rollback()"))
 
+    def test_usage_shape_trial_keeps_account_scope_and_exact_parity(self):
+        source=(ROOT/"tests/accounting_query_performance.py").read_text()
+        for marker in ("WITH rows AS MATERIALIZED", "WHERE a.username=l.username",
+                       "public.app_accounting_row_anomalous(a)", "shape-current-repeat",
+                       "assert before==after==repeat==expected",
+                       'trial_usage_query_shape(cur,guarded,clean_results,"clean")',
+                       'trial_usage_query_shape(cur,guarded,duplicate_results,"duplicates")',
+                       "usage-shape-empty", "usage-shape-invalid-identity",
+                       "result[0]==(0,0,0,0,0,0,0,None,0)",
+                       "result[0][:7]==(6,14,6,4,0,2,1)",
+                       "production_query_unchanged=true"):
+            self.assertIn(marker,source)
+
     def test_concurrent_write_benchmark_preserves_correctness(self):
         source=(ROOT/"tests/accounting_query_performance.py").read_text()
         for marker in ("ThreadPoolExecutor(max_workers=6)","threading.Barrier(6",
