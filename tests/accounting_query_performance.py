@@ -106,6 +106,62 @@ def trial_usage_guard_index(cur, guarded, cases, snapshot):
           "exact_projection=true index_rolled_back=true",flush=True)
 
 
+def trial_usage_query_shape(cur, guarded, cases, snapshot):
+    # Candidate only: read the account's rows once, then reuse the same
+    # materialized projection. Preserve the canonical anomaly predicate,
+    # numeric counters, transaction clock, and duplicate identity scope.
+    candidate = """
+        SELECT s.upload_bytes, s.download_bytes, s.session_count,
+               s.open_sessions, s.stale_sessions, s.anomalous_sessions,
+               s.observed_nas_count, s.latest_accounting_at,
+               s.duplicate_candidate_groups
+        FROM public.app_lab_accounts l
+        CROSS JOIN LATERAL (
+            WITH rows AS MATERIALIZED (
+                SELECT a.acctinputoctets, a.acctoutputoctets,
+                       a.acctstarttime, a.acctupdatetime, a.acctstoptime,
+                       a.nasipaddress, a.acctsessionid,
+                       public.app_accounting_row_anomalous(a) AS anomalous
+                FROM public.radacct a
+                WHERE a.username=l.username
+            ), totals AS (
+                SELECT COALESCE(SUM(GREATEST(COALESCE(acctinputoctets,0),0)::numeric),0) AS upload_bytes,
+                       COALESCE(SUM(GREATEST(COALESCE(acctoutputoctets,0),0)::numeric),0) AS download_bytes,
+                       COUNT(*)::bigint AS session_count,
+                       COUNT(*) FILTER (WHERE acctstoptime IS NULL)::bigint AS open_sessions,
+                       COUNT(*) FILTER (WHERE acctstoptime IS NULL
+                           AND COALESCE(acctupdatetime,acctstarttime) < now()-interval '10 minutes')::bigint AS stale_sessions,
+                       COUNT(*) FILTER (WHERE anomalous)::bigint AS anomalous_sessions,
+                       COUNT(DISTINCT nasipaddress)::bigint AS observed_nas_count,
+                       MAX(COALESCE(acctstoptime,acctupdatetime,acctstarttime))::timestamptz AS latest_accounting_at
+                FROM rows
+            ), duplicates AS (
+                SELECT COUNT(*)::bigint AS duplicate_candidate_groups
+                FROM (
+                    SELECT nasipaddress,acctsessionid,acctstarttime
+                    FROM rows
+                    WHERE nasipaddress IS NOT NULL
+                      AND acctsessionid IS NOT NULL AND acctsessionid <> ''
+                      AND acctstarttime IS NOT NULL
+                    GROUP BY nasipaddress,acctsessionid,acctstarttime
+                    HAVING COUNT(*) > 1
+                ) groups
+            )
+            SELECT totals.*,duplicates.duplicate_candidate_groups
+            FROM totals CROSS JOIN duplicates
+        ) s
+        WHERE l.username=%(user)s
+    """
+    for label,user,expected in cases:
+        params={"user":user}
+        before=sample(cur,guarded,params,label,"shape-current")
+        after=sample(cur,candidate,params,label,"shape-materialized")
+        repeat=sample(cur,guarded,params,label,"shape-current-repeat")
+        assert before==after==repeat==expected, f"Query shape changed exact usage result: {label}"
+    print(f"PERF USAGE SHAPE TRIAL PASS snapshot={snapshot} cases={len(cases)} "
+          "exact_projection=true production_query_unchanged=true",flush=True)
+
+
 def compare_usage_guard(cur):
     # Both reads run on the exact same snapshot with the migrated indexes.
     # The baseline is the pre-guard projection, with the same account boundary.
@@ -134,6 +190,7 @@ def compare_usage_guard(cur):
             assert after[0][:8]==before[0] and after[0][8]==0,label
         clean_results.append((label,user,after))
     trial_usage_guard_index(cur,guarded,clean_results,"clean")
+    trial_usage_query_shape(cur,guarded,clean_results,"clean")
 
     # Add 100 known duplicate candidates for ONE heavy account, in the
     # existing disposable transaction. Source rows have unique session IDs.
@@ -173,11 +230,39 @@ def compare_usage_guard(cur):
     raw=cur.fetchone()
     assert after[0][:3]==raw,"Raw counters do not match stored rows"
     assert up>0 and down>0
-    trial_usage_guard_index(cur,guarded,[
-        ("usage-guard-100-duplicates",params["user"],after),
-        *clean_results[1:]
-    ],"duplicates")
+    duplicate_results=[("usage-guard-100-duplicates",params["user"],after), *clean_results[1:]]
+    trial_usage_guard_index(cur,guarded,duplicate_results,"duplicates")
+    trial_usage_query_shape(cur,guarded,duplicate_results,"duplicates")
     print("PERF USAGE GUARD PASS base_rows=100000 duplicate_rows=100 candidate_groups=100 controls=2 raw_totals_preserved=true",flush=True)
+
+    # Additional isolated edge cases after the original 100100-row check.
+    # A registered empty account must have a zero report, not disappear.
+    cur.execute("""
+        INSERT INTO app_lab_accounts(username,plan_id)
+        VALUES ('lab_eeeeeeeeeeee','11111111-1111-4111-8111-111111111111'),
+               ('lab_dddddddddddd','11111111-1111-4111-8111-111111111111');
+        INSERT INTO radacct(acctsessionid,acctuniqueid,username,nasipaddress,
+            acctstarttime,acctupdatetime,acctstoptime,acctinputoctets,acctoutputoctets)
+        VALUES
+          ('',md5('shape-empty-id-1'),'lab_dddddddddddd','10.255.70.21',now()-interval '2 minutes',now(),NULL,0,1),
+          ('',md5('shape-empty-id-2'),'lab_dddddddddddd','10.255.70.21',now()-interval '2 minutes',now(),NULL,0,1),
+          ('missing-start',md5('shape-null-start-1'),'lab_dddddddddddd','10.255.70.21',NULL,NULL,NULL,NULL,2),
+          ('missing-start',md5('shape-null-start-2'),'lab_dddddddddddd','10.255.70.21',NULL,NULL,NULL,-1,2),
+          ('duplicate',md5('shape-valid-1'),'lab_dddddddddddd','10.255.70.21',now()-interval '3 minutes',now(),now(),3,4),
+          ('duplicate',md5('shape-valid-2'),'lab_dddddddddddd','10.255.70.21',now()-interval '3 minutes',now(),now(),3,4)
+    """)
+    edge_results=[]
+    for label,user in (("usage-shape-empty","lab_eeeeeeeeeeee"),
+                       ("usage-shape-invalid-identity","lab_dddddddddddd")):
+        cur.execute(guarded,{"user":user})
+        result=cur.fetchall()
+        assert len(result)==1,label
+        if label=="usage-shape-empty":
+            assert result[0]==(0,0,0,0,0,0,0,None,0),label
+        else:
+            assert result[0][:7]==(6,14,6,4,0,2,1) and result[0][8]==1,label
+        edge_results.append((label,user,result))
+    trial_usage_query_shape(cur,guarded,edge_results,"edge-cases")
 
 
 def indexes(plan):
