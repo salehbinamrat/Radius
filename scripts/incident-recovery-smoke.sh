@@ -212,6 +212,21 @@ done
 check_outage_snapshot $'outage-interim|10|40|NULL|30|10|20\noutage-start|70|70|NULL|0|0|0\noutage-stop|10|40|NULL|30|10|20'
 echo 'OUTAGE_ACCOUNTING_CONCURRENT_START_PASS replies=2 exact_snapshot=true'
 
+# Dispatch a valid Stop and an older Interim for the same recovered session
+# before any sequential Stop replay. Neither packet may be lost and the final
+# logical row must be closed with the Stop's values regardless of arrival order.
+wire "$session_prefix-outage-stop" Stop 90 80 300 600 &
+stop_replay=$!
+wire "$session_prefix-outage-stop" Interim-Update 20 10 4 8 &
+stale_interim=$!
+settle_failed=0
+for settle_pid in "$stop_replay" "$stale_interim"; do
+  if ! wait "$settle_pid"; then settle_failed=1; fi
+done
+(( settle_failed == 0 )) || { echo 'OUTAGE_ACCOUNTING_CONCURRENT_SETTLE_NO_REPLY' >&2; exit 1; }
+check_outage_snapshot $'outage-interim|10|40|NULL|30|10|20\noutage-start|70|70|NULL|0|0|0\noutage-stop|10|90|90|80|300|600'
+echo 'OUTAGE_ACCOUNTING_CONCURRENT_SETTLE_PASS replies=2 closed_snapshot_exact=true'
+
 # Simulate explicit NAS retransmission; not automatic server buffering.
 for replay in 1 2; do
   wire "$session_prefix-outage-start" Start 70 0 0 0
