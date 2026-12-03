@@ -18,11 +18,14 @@ args = sys.argv[1:]
 body = sys.stdin.read()
 if args == ["packet"]:
     a = dict(line.split(" = ", 1) for line in body.splitlines())
-    key = a["Class"]
+    token = a.get("Class", "")
     session = a["Acct-Session-Id"].strip('"')
+    key = (token or "fallback") + ":" + session
     assert a["NAS-IP-Address"] in ("192.0.2.243", "192.0.2.244")
     owner = a["User-Name"].strip('"')
-    assert key.startswith("0x61693a") and len(key) == 40
+    assert not token or (token.startswith("0x61693a") and len(token) == 40)
+    if fault == "class_loss" and not token:
+        key = next(k for k,r in rows.items() if r[1] == session)
     t, d, up, down = [int(a[x]) for x in ("Event-Timestamp", "Acct-Session-Time", "Acct-Input-Octets", "Acct-Output-Octets")]
     stage = a["Acct-Status-Type"]
     if fault == "transport": sys.exit(1)
@@ -51,12 +54,20 @@ else:
         if fault == "cleanup": sys.exit(1)
         if fault != "residue": state.write_text("{}")
     elif "count(DISTINCT" in body:
-        print("2|1" if fault == "keys" else str(len(rows))+"|"+str(len(rows)))
+        sid = next(x.split("=",1)[1] for x in args if x.startswith("session_id="))
+        selected = [r for r in rows.values() if r[1] == sid]
+        result = str(len(selected))+"|"+str(len(selected))
+        if "sum(acctinputoctets)" in body:
+            result += "|" + str(sum(r[7] for r in selected)) + "|" + str(sum(r[8] for r in selected))
+            if fault == "totals": result = "2|2|300|600"
+        elif fault == "keys": result = "2|1"
+        print(result)
     elif "SELECT count(*)" in body:
         print(1 if fault == "occupied" else len(rows))
     else:
         assert "host(nasipaddress)" in body and "acctstarttime" in body
-        for row in sorted(rows.values(), key=lambda r:r[3]):
+        sid = next(x.split("=",1)[1] for x in args if x.startswith("session_id="))
+        for row in sorted((r for r in rows.values() if r[1] == sid), key=lambda r:(r[3],r[7])):
             print("|".join(map(str,row[1:9])))
 '''
 
@@ -68,6 +79,8 @@ class AccountingClassChecks(unittest.TestCase):
                 ("transport", 1, "transport failed"), ("collision", 1, "snapshot differs"),
                 ("replay", 1, "snapshot differs"), ("scope", 1, "snapshot differs"),
                 ("keys", 1, "distinct key control failed"),
+                ("class_loss", 1, "snapshot differs"),
+                ("totals", 1, "characterization totals differ"),
                 ("cleanup", 1, "cleanup failed"), ("residue", 1, "cleanup verification failed")):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -91,6 +104,8 @@ class AccountingClassChecks(unittest.TestCase):
                 self.assertEqual("ACCOUNTING_CLASS_IDENTITY_CHARACTERIZED cycles=2 replays=2 distinct_keys=2 billing_ready=false"
                                  in result.stdout, code == 0)
                 self.assertEqual("ACCOUNTING_CLASS_SCOPE_PRESERVED mismatches=6 billing_ready=false"
+                                 in result.stdout, code == 0)
+                self.assertEqual("ACCOUNTING_CLASS_LOSS_CHARACTERIZED cases=3 rows=2 double_count_risk=true billing_ready=false"
                                  in result.stdout, code == 0)
                 if error: self.assertIn(error, result.stderr)
                 self.assertNotIn("a"*48, result.stdout+result.stderr)
