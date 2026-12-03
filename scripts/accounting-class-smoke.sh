@@ -20,11 +20,13 @@ class_b="0x61693a$(openssl rand -hex 16)"
 [[ "$username" =~ ^lab_[a-f0-9]{12}$ && "$session_id" =~ ^class_[a-f0-9]{16}$ ]]
 [[ "$class_a" =~ ^0x61693a[a-f0-9]{32}$ && "$class_b" =~ ^0x61693a[a-f0-9]{32}$ && "$class_a" != "$class_b" ]]
 original_session_id="$session_id"
+reuse_session_id="class_$(openssl rand -hex 8)"
+[[ "$reuse_session_id" =~ ^class_[a-f0-9]{16}$ && "$reuse_session_id" != "$original_session_id" ]]
 base=$(($(date +%s)-900))
 [[ "$base" -gt 0 && "$base" -lt 4294966995 ]]
 sql() {
   docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -U radius -d radius \
-    -v username="$username" -v other_user="$other_user" -v base="$base" -v session_id="$session_id" -v original_session_id="$original_session_id"
+    -v username="$username" -v other_user="$other_user" -v base="$base" -v session_id="$session_id" -v original_session_id="$original_session_id" -v reuse_session_id="$reuse_session_id"
 }
 count_rows() {
   sql <<'SQL'
@@ -38,7 +40,7 @@ cleanup() {
   trap - EXIT
   if ! sql <<'SQL' >/dev/null
 DELETE FROM radacct WHERE username IN (:'username', :'other_user')
- AND (acctsessionid=:'session_id' OR acctsessionid=:'original_session_id');
+ AND acctsessionid IN (:'session_id', :'original_session_id', :'reuse_session_id');
 SQL
   then
     echo 'Class fixture cleanup failed' >&2
@@ -50,6 +52,7 @@ SQL
   fi
   if [[ "$rc" == 0 && "$ready" == 1 ]]; then
     echo 'ACCOUNTING_CLASS_IDENTITY_CHARACTERIZED cycles=2 replays=2 distinct_keys=2 billing_ready=false'
+    echo 'ACCOUNTING_CLASS_REUSED_TOKEN_CONTROL distinct_session_ids=2 exact_rows=2 billing_ready=false'
     echo 'ACCOUNTING_CLASS_SCOPE_PRESERVED mismatches=6 billing_ready=false'
     echo 'ACCOUNTING_CLASS_LOSS_CHARACTERIZED cases=3 rows=2 double_count_risk=true billing_ready=false'
   fi
@@ -68,7 +71,25 @@ packet() {
   printf 'Acct-Session-Time = %s\nAcct-Input-Octets = %s\nAcct-Output-Octets = %s\n' "$duration" "$up" "$down"
 }
 send_packet() {
-  packet "$@" | lab_radius_accounting || { echo "Class probe transport failed: $2 offset=$3" >&2; exit 1; }
+  # On strict transport failure, collect only counts for synthetic identities.
+  # No packet contents, raw SQL diagnostics, token or credential is logged.
+  # A committed current row with NO_REPLY is different from a missing row.
+  if ! packet "$@" | lab_radius_accounting; then
+    echo "Class probe transport failed: $2 offset=$3" >&2
+    local diagnostic
+    if diagnostic=$(sql <<'SQL'
+SELECT count(*) FILTER (WHERE acctsessionid=:'session_id')::text || '|' ||
+       count(*) FILTER (WHERE acctsessionid=:'original_session_id')::text || '|' ||
+       count(DISTINCT acctuniqueid)::text
+FROM radacct WHERE username=:'username';
+SQL
+    ) && [[ "$diagnostic" =~ ^[0-9]+\|[0-9]+\|[0-9]+$ ]]; then
+      printf 'CLASS_STRICT_FAILURE_COUNTS current_rows|original_rows|distinct_keys=%s\n' "$diagnostic" >&2
+    else
+      echo 'CLASS_STRICT_FAILURE_COUNTS unavailable' >&2
+    fi
+    exit 1
+  fi
 }
 observe_mismatch() {
   local result
@@ -99,6 +120,31 @@ send_packet "$class_a" Interim-Update 60 60 100 200
 send_packet "$class_a" Stop 120 120 200 400
 first="$session_id|192.0.2.243|0|120|120|120|200|400"
 check "$first"
+# Isolate upstream Class + Acct-Session-Id hashing BEFORE the intentional
+# scope mismatches. Keep the original late-reuse and Class-loss checks below.
+session_id="$reuse_session_id"
+send_packet "$class_a" Start 600 0 0 0
+check "$session_id|192.0.2.243|600|600|NULL|0|0|0"
+send_packet "$class_a" Stop 660 60 40 80
+check "$session_id|192.0.2.243|600|660|660|60|40|80"
+reuse_keys=$(sql <<'SQL'
+SELECT count(*)::text || '|' || count(DISTINCT acctuniqueid)::text
+FROM radacct WHERE username=:'username'
+ AND acctsessionid IN (:'original_session_id', :'reuse_session_id');
+SQL
+)
+[[ "$reuse_keys" == '2|2' && "$(count_rows)" == 2 ]] || {
+  echo 'Class reused token distinct session control failed' >&2; exit 1;
+}
+# Remove only the verified independent synthetic control row. Existing
+# counts and original negative/replay/loss assertions remain unchanged.
+sql <<'SQL' >/dev/null
+DELETE FROM radacct WHERE username=:'username' AND acctsessionid=:'reuse_session_id';
+SQL
+session_id="$original_session_id"
+check "$first"
+[[ "$(count_rows)" == 1 ]] || { echo 'Class reuse fixture cleanup failed' >&2; exit 1; }
+echo 'CLASS_REUSED_TOKEN_EARLY_CONTROL_PASS distinct_session_ids=2'
 send_packet "$class_b" Start 180 0 0 0
 send_packet "$class_b" Interim-Update 240 60 700 900
 second_open="$session_id|192.0.2.243|180|240|NULL|60|700|900"
@@ -131,7 +177,7 @@ SQL
 # The existing fallback key differs from the Class key; cumulative snapshots
 # can represent the SAME logical session twice. Never treat this as billing.
 session_id="class_$(openssl rand -hex 8)"
-[[ "$session_id" =~ ^class_[a-f0-9]{16}$ && "$session_id" != "$original_session_id" ]]
+[[ "$session_id" =~ ^class_[a-f0-9]{16}$ && "$session_id" != "$original_session_id" && "$session_id" != "$reuse_session_id" ]]
 send_packet "$class_a" Start 360 0 0 0
 send_packet "$class_a" Interim-Update 420 60 100 200
 with_class="$session_id|192.0.2.243|360|420|NULL|60|100|200"
