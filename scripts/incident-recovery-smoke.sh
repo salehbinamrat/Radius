@@ -69,3 +69,25 @@ done
 wait_archive closed "$incident" >/dev/null
 stopped=0
 echo 'Isolated PostgreSQL confirmed incident, stable identity after API restart, and confirmed recovery PASS'
+
+# This test deliberately kills PostgreSQL connections. API readiness does not
+# prove every FreeRADIUS SQL pool socket has recovered. Run 47088626015
+# recorded SQLSTATE 57P01 and a later valid accounting request with NO_REPLY.
+# Reinitialize the RADIUS pool in this disposable CI stack before unrelated
+# strict accounting tests. This is explicit coordinated lab recovery, NOT
+# evidence of automatic RADIUS recovery and NOT a production restart policy.
+docker compose restart radius >/dev/null
+for i in $(seq 1 20); do
+  if docker compose exec -T radius /usr/local/bin/radius-health-probe.sh; then
+    echo 'RADIUS authenticated transport ready after coordinated lab restart'
+    break
+  fi
+  if (( i == 20 )); then
+    echo 'RADIUS coordinated lab recovery failed' >&2
+    exit 1
+  fi
+  sleep 2
+done
+# The subsequent mandatory PAP and wire accounting gates still require real
+# authenticated responses and stored rows; never convert NO_REPLY to success.
+echo 'LAB_COORDINATED_RADIUS_RECOVERY transport_ready=true automatic_sql_recovery_verified=false'
