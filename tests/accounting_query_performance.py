@@ -391,6 +391,127 @@ def compare_concurrent_writes(conn,db,query):
     # values, session/open counts, anomalies, NAS count and last accounting.
     assert baseline[:4]==candidate[:4] and baseline[5:]==candidate[5:], "Usage report changed"
     print("PERF CONCURRENT exact cumulative updates and lab isolation preserved",flush=True)
+    compare_concurrent_usage(conn,db,ids)
+
+
+def compare_concurrent_usage(conn,db,ids):
+    # Same committed disposable fixture and identical indexes in both runs.
+    # No production writes. Each writer increments disjoint sessions once;
+    # both SQL shapes are compared inside one read-only MVCC snapshot.
+    current=actual_usage_query()
+    previous=previous_usage_query()
+    heavy={"user":"lab_000000000000"}
+    with conn.cursor() as cur:
+        cur.execute(previous,heavy)
+        initial=cur.fetchone()
+        cur.execute(current,heavy)
+        assert cur.fetchone()==initial and initial[8]==0
+        cur.execute("SELECT count(*) FROM radacct")
+        assert cur.fetchone()==(100000,)
+    conn.commit()
+
+    def run_phase(primary,reference,phase):
+        barrier=threading.Barrier(6,timeout=60)
+        def worker(number):
+            worker_conn=connect(db)
+            timings=[]
+            try:
+                if number>=4:
+                    worker_conn.set_session(isolation_level="REPEATABLE READ",readonly=True)
+                with worker_conn.cursor() as cur:
+                    for batch in range(10):
+                        barrier.wait()
+                        if number<4:
+                            start_index=number*250+batch*25
+                            for ident in ids[start_index:start_index+25]:
+                                started=time.perf_counter()
+                                cur.execute("""
+                                    UPDATE public.radacct
+                                    SET acctinputoctets=acctinputoctets+1,
+                                        acctoutputoctets=acctoutputoctets+2
+                                    WHERE radacctid=%s AND acctstoptime IS NULL
+                                    """,(ident,))
+                                assert cur.rowcount==1,"Usage workload write count"
+                                worker_conn.commit()
+                                timings.append((time.perf_counter()-started)*1000)
+                        else:
+                            for _ in range(10):
+                                started=time.perf_counter()
+                                cur.execute(primary,heavy)
+                                result=cur.fetchall()
+                                timings.append((time.perf_counter()-started)*1000)
+                                cur.execute(reference,heavy)
+                                assert result==cur.fetchall() and len(result)==1,"Concurrent usage snapshot mismatch"
+                                row=result[0]
+                                delta=row[0]-initial[0]
+                                assert 0<=delta<=1000 and row[1]-initial[1]==2*delta,"Concurrent usage counters inconsistent"
+                                assert row[2:4]==initial[2:4] and row[5:]==initial[5:],"Concurrent usage identity changed"
+                                worker_conn.commit()
+                            for username in ("lab_0000000004e1","lab_ffffffffffff"):
+                                params={"user":username}
+                                cur.execute(primary,params)
+                                assert cur.fetchall()==[],"Concurrent usage scope escaped"
+                                cur.execute(reference,params)
+                                assert cur.fetchall()==[],"Reference usage scope escaped"
+                                worker_conn.commit()
+                        barrier.wait()
+                return timings
+            except BaseException:
+                barrier.abort()
+                raise
+            finally:
+                worker_conn.close()
+
+        started=time.perf_counter()
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            jobs=[executor.submit(worker,n) for n in range(6)]
+            samples=[job.result() for job in jobs]
+        duration=time.perf_counter()-started
+        for kind,values in (("write",sum(samples[:4],[])),("usage-read",sum(samples[4:],[]))):
+            values.sort()
+            assert len(values)==(1000 if kind=="write" else 200)
+            print("PERF USAGE CONCURRENT "+json.dumps({
+                "phase":phase,"kind":kind,"operations":len(values),
+                "median_ms":round(statistics.median(values),4),
+                "p95_ms":round(values[math.ceil(len(values)*.95)-1],4),
+                "max_ms":round(values[-1],4),
+                "workload_seconds":round(duration,4),
+                "read_timing":"primary_sql_only_paired_reference_untimed"
+            },sort_keys=True),flush=True)
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT count(*),count(*) FILTER (
+                    WHERE acctinputoctets=radacctid*100+2
+                      AND acctoutputoctets=radacctid*100+4)
+                FROM public.radacct WHERE radacctid=ANY(%s)
+                """,(ids,))
+            assert cur.fetchone()==(1000,1000),"Usage workload lost or repeated writes"
+            cur.execute("SELECT count(*) FROM public.radacct")
+            assert cur.fetchone()==(100000,),"Usage workload row count changed"
+            cur.execute(current,heavy)
+            final=cur.fetchone()
+            cur.execute(previous,heavy)
+            assert final==cur.fetchone(),"Final usage projection differs"
+            assert final[:2]==(initial[0]+1000,initial[1]+2000),"Final usage totals differ"
+            assert final[2:4]==initial[2:4] and final[5:]==initial[5:],"Final usage identity differs"
+        conn.commit()
+        print(f"PERF USAGE CONCURRENT PASS phase={phase} writes=1000 paired_reads=200 "
+              "scope_controls=40 exact_projection=true",flush=True)
+
+    run_phase(previous,current,"previous")
+    with conn.cursor() as cur:
+        cur.execute("""
+            UPDATE public.radacct SET acctinputoctets=acctinputoctets-1,
+                acctoutputoctets=acctoutputoctets-2 WHERE radacctid=ANY(%s)
+            """,(ids,))
+        assert cur.rowcount==1000
+        cur.execute(current,heavy)
+        restored=cur.fetchone()
+        assert restored[:4]==initial[:4] and restored[5:]==initial[5:],"Usage workload reset mismatch"
+        cur.execute("ANALYZE public.radacct")
+    conn.commit()
+    run_phase(current,previous,"materialized")
+    print("PERF USAGE CONCURRENT exact writes and paired MVCC reads preserved",flush=True)
 
 def main():
     if os.environ.get("CI")!="true" or os.environ.get("RADIUS_PERF_TEST_ACK")!="isolated-ci":
