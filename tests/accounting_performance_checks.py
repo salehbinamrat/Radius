@@ -70,5 +70,22 @@ class AccountingPerformanceChecks(unittest.TestCase):
         self.assertLess(source.index('concurrent_workload(db,query,ids,"baseline")'),
                         source.index('concurrent_workload(db,query,ids,"candidate")'))
 
+    def test_concurrent_usage_benchmark_preserves_snapshot_and_scope(self):
+        source=(ROOT/"tests/accounting_query_performance.py").read_text()
+        for marker in ("compare_concurrent_usage(conn,db,ids)",
+                       'isolation_level="REPEATABLE READ",readonly=True',
+                       "for batch in range(10)", "start_index=number*250+batch*25",
+                       "result==cur.fetchall() and len(result)==1",
+                       "row[1]-initial[1]==2*delta",
+                       "Concurrent usage scope escaped",
+                       "Usage workload lost or repeated writes",
+                       "initial[0]+1000,initial[1]+2000",
+                       "Usage workload reset mismatch",
+                       'run_phase(previous,current,"previous")',
+                       'run_phase(current,previous,"materialized")',
+                       "writes=1000 paired_reads=200", "scope_controls=40 exact_projection=true",
+                       "primary_sql_only_paired_reference_untimed"):
+            self.assertIn(marker,source)
+
 if __name__=="__main__":
     unittest.main()
