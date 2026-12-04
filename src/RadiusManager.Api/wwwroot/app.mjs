@@ -1,7 +1,7 @@
 import { createRefreshCoordinator } from './refresh-coordinator.mjs';
 import { normalizedPlan } from './plan-utils.mjs';
 import { buildOverviewSnapshot } from './overview-model.mjs';
-import { buildUsageViewSnapshot } from './usage-view-model.mjs';
+import { buildUsageViewSnapshot, buildReconciliationViewSnapshot } from './usage-view-model.mjs';
 import { buildPlanViewSnapshot } from './plan-view-model.mjs';
 import { buildVoucherViewSnapshot } from './voucher-view-model.mjs';
 import { eligibleVoucherPlans } from './voucher-create-model.mjs';
@@ -178,7 +178,8 @@ function renderSelectors() {
   }
   if ([...usageSelect.options].some(o => o.value === currentUser))
     usageSelect.value = currentUser;
-  el('loadUsage').disabled = usageSelect.options.length === 0;
+  if (usageSelect.value !== currentUser) resetUsage();
+  el('loadUsage').disabled = usageSelect.options.length === 0 || usageDisplay.kind === 'loading';
 }
 function publishOverview() {
   window.dispatchEvent(new CustomEvent('radius-overview-updated', {
@@ -257,8 +258,25 @@ async function queryUsage(username) {
     const response = await call(`/api/lab-accounts/${encodeURIComponent(username)}/usage`);
     // Ignore late replies after a new selection, logout or navigation.
     if (!isCurrentUsage(generation, username)) return;
+    if (response?.username !== username) throw new Error('رد الاستهلاك لا يطابق الكرت المختار.');
     const snapshot = buildUsageViewSnapshot(username, response);
-    publishUsage({ kind: 'success', snapshot });
+    let reconciliation;
+    try {
+      const evidence = await call(`/api/lab-accounts/${encodeURIComponent(username)}/reconciliation`);
+      if (!isCurrentUsage(generation, username)) return;
+      reconciliation = buildReconciliationViewSnapshot(username, evidence);
+      // The reads are separate snapshots. Never claim a closed report if
+      // either read exposes candidates, or their counts disagree.
+      const expected = snapshot.duplicateCandidateGroups;
+      const count = reconciliation.groups.length.toLocaleString('en-US');
+      if (reconciliation.hasMore || count !== expected || reconciliation.groups.length > 0)
+        snapshot.finality = 'غير نهائي';
+    } catch {
+      if (!isCurrentUsage(generation, username)) return;
+      reconciliation = { kind: 'error' };
+      snapshot.finality = 'غير نهائي';
+    }
+    publishUsage({ kind: 'success', snapshot: { ...snapshot, reconciliation } });
   } catch (err) {
     if (!isCurrentUsage(generation, username)) return;
     const message = err instanceof Error ? err.message : 'تعذر قراءة الاستهلاك.';
