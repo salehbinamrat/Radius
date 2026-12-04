@@ -16,6 +16,9 @@ rows = json.loads(state.read_text()) if state.exists() else {}
 fault = os.environ.get("CLASS_FAULT", "")
 args = sys.argv[1:]
 body = sys.stdin.read()
+if args == ["compose", "exec", "-T", "radius", "/usr/local/bin/radius-health-probe.sh"]:
+    print("raw diagnostic mock, must not be exposed")
+    sys.exit(int(fault == "reuse_transport_unresponsive"))
 if args == ["packet"]:
     a = dict(line.split(" = ", 1) for line in body.splitlines())
     token = a.get("Class", "")
@@ -28,7 +31,12 @@ if args == ["packet"]:
         key = next(k for k,r in rows.items() if r[1] == session)
     t, d, up, down = [int(a[x]) for x in ("Event-Timestamp", "Acct-Session-Time", "Acct-Input-Octets", "Acct-Output-Octets")]
     stage = a["Acct-Status-Type"]
-    if fault == "transport" or (fault == "late_transport" and stage == "Start" and rows and t == next(iter(rows.values()))[0]+360): sys.exit(1)
+    if stage == "Start" and rows:
+        offset = t - next(iter(rows.values()))[0]
+        if (fault == "late_transport" and offset == 360
+                or fault in ("reuse_transport", "reuse_transport_unresponsive") and offset == 600):
+            sys.exit(1)
+    if fault == "transport": sys.exit(1)
     if fault == "collision": key = session
     if fault == "reuse_collision" and stage == "Start" and rows and t == next(iter(rows.values()))[0]+600: key = next(iter(rows))
     if not rows: base = t
@@ -91,6 +99,8 @@ class AccountingClassChecks(unittest.TestCase):
                 ("", 0, ""), ("outside", 2, "outside disposable CI"),
                 ("occupied", 1, "identity already in use"),
                 ("transport", 1, "transport failed"), ("late_transport", 1, "current_rows|original_rows|distinct_keys=0|2|2"),
+                ("reuse_transport", 1, "current_rows|original_rows|distinct_keys=0|1|1"),
+                ("reuse_transport_unresponsive", 1, "current_rows|original_rows|distinct_keys=0|1|1"),
                 ("reuse_collision", 1, "snapshot differs"), ("collision", 1, "snapshot differs"),
                 ("replay", 1, "snapshot differs"), ("scope", 1, "snapshot differs"),
                 ("keys", 1, "distinct key control failed"),
@@ -125,6 +135,12 @@ class AccountingClassChecks(unittest.TestCase):
                 self.assertEqual("ACCOUNTING_CLASS_LOSS_CHARACTERIZED cases=3 rows=2 double_count_risk=true billing_ready=false"
                                  in result.stdout, code == 0)
                 if error: self.assertIn(error, result.stderr)
+                if fault in ("transport", "late_transport", "reuse_transport", "reuse_transport_unresponsive"):
+                    status = "UNVERIFIED" if fault == "reuse_transport_unresponsive" else "VERIFIED"
+                    self.assertIn(f"CLASS_STRICT_FAILURE_STATUS_SERVER {status}", result.stderr)
+                else:
+                    self.assertNotIn("CLASS_STRICT_FAILURE_STATUS_SERVER", result.stderr)
+                self.assertNotIn("raw diagnostic mock", result.stdout+result.stderr)
                 self.assertNotIn("a"*48, result.stdout+result.stderr)
                 if fault in ("outside", "occupied"):
                     self.assertFalse(state.exists())

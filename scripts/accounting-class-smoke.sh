@@ -88,6 +88,14 @@ SQL
     else
       echo 'CLASS_STRICT_FAILURE_COUNTS unavailable' >&2
     fi
+    # Separate reachability of the authenticated loopback status endpoint
+    # from the accounting transport failure. This is one read-only probe,
+    # not a retry; even a verified response leaves the strict test failed.
+    if timeout 8s docker compose exec -T radius /usr/local/bin/radius-health-probe.sh >/dev/null 2>&1; then
+      echo 'CLASS_STRICT_FAILURE_STATUS_SERVER VERIFIED' >&2
+    else
+      echo 'CLASS_STRICT_FAILURE_STATUS_SERVER UNVERIFIED' >&2
+    fi
     exit 1
   fi
 }
