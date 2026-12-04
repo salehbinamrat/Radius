@@ -39,3 +39,36 @@ export function buildUsageViewSnapshot(username, result) {
     scope: 'lab-accounting-estimate',
   };
 }
+
+// Reconciliation evidence is a separate read-only snapshot, not a balance.
+// Reject malformed scope/flags instead of silently presenting an empty list.
+export function buildReconciliationViewSnapshot(username, result) {
+  const fail = () => { throw new TypeError('تعذر التحقق من أدلة المصالحة.'); };
+  if (typeof username !== 'string' || !/^lab_[a-f0-9]{12}$/.test(username) ||
+      !result || result.username !== username || result.labOnly !== true ||
+      result.reconciliationApplied !== false || result.billingVerified !== false ||
+      result.quotaEnforced !== false || result.limit !== 100 ||
+      typeof result.hasMore !== 'boolean' || !Array.isArray(result.groups) ||
+      result.groups.length > 100 || (result.hasMore && result.groups.length !== 100)) fail();
+  const count = value => Number.isSafeInteger(value) && value >= 0;
+  const bytes = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+  const groups = result.groups.map(g => {
+    if (!g || typeof g.nasIp !== 'string' || !g.nasIp ||
+        typeof g.sessionId !== 'string' || !g.sessionId ||
+        typeof g.startedAt !== 'string' || !Number.isFinite(Date.parse(g.startedAt)) ||
+        !count(g.rows) || g.rows < 2 || !count(g.openRows) || g.openRows > g.rows ||
+        !count(g.anomalousRows) || g.anomalousRows > g.rows ||
+        !bytes(g.rawUploadBytes) || !bytes(g.rawDownloadBytes) ||
+        !['identical-closed-snapshots', 'mixed-or-incomplete-snapshots'].includes(g.evidence) ||
+        (g.evidence === 'identical-closed-snapshots' && (g.openRows !== 0 || g.anomalousRows !== 0))) fail();
+    return {
+      nasIp: g.nasIp, sessionId: g.sessionId, startedAt: new Date(g.startedAt).toISOString(),
+      rows: displayCount(g.rows), openRows: displayCount(g.openRows),
+      anomalousRows: displayCount(g.anomalousRows),
+      rawUpload: displayBytes(g.rawUploadBytes), rawDownload: displayBytes(g.rawDownloadBytes),
+      evidence: g.evidence === 'identical-closed-snapshots'
+        ? 'لقطات مغلقة متطابقة' : 'لقطات مختلفة أو غير مكتملة',
+    };
+  });
+  return { kind: 'ready', groups, hasMore: result.hasMore };
+}

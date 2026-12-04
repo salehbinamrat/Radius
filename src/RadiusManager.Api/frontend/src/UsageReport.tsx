@@ -1,5 +1,13 @@
 import { useEffect, useState } from 'react';
 
+type ReconciliationGroup = {
+  nasIp: string; sessionId: string; startedAt: string;
+  rows: string; openRows: string; anomalousRows: string;
+  rawUpload: string; rawDownload: string; evidence: string;
+};
+type Reconciliation = { kind: 'error' } |
+  { kind: 'ready'; groups: ReconciliationGroup[]; hasMore: boolean };
+
 type UsageSnapshot = {
   username: string;
   total: string;
@@ -14,6 +22,7 @@ type UsageSnapshot = {
   finality: string;
   warning: string;
   scope: 'lab-accounting-estimate';
+  reconciliation?: Reconciliation;
 };
 type UsageState =
   | { kind: 'unloaded' }
@@ -24,6 +33,33 @@ const empty: UsageState = { kind: 'unloaded' };
 
 function Metric({ title, value }: { title: string; value: string }) {
   return <div><span>{title}</span><strong>{value}</strong></div>;
+}
+
+function ReconciliationEvidence({ data }: { data?: Reconciliation }) {
+  return <section aria-label="أدلة المصالحة المحاسبية" className="surface-card">
+    <h3>أدلة المصالحة المحاسبية</h3>
+    <p className="section-note">قراءة مستقلة عن إجمالي الاستهلاك، وقد تتغير البيانات بين الطلبين. لا دمج أو خصم للرصيد حتى عند تطابق اللقطات.</p>
+    {data?.kind !== 'ready' ? <p role="status" className="warning-note">تعذر التحقق من أدلة المصالحة. أعد الاستعلام؛ لا تعتبر عدم ظهور التفاصيل دليلا على عدم التكرار.</p> :
+      <>
+        {data.hasMore && <p role="status" className="warning-note">توجد مجموعات إضافية؛ المعروض أول 100 مجموعة فقط.</p>}
+        {data.groups.length === 0 ? <p role="status">لم تظهر مجموعات مرشحة في قراءة الأدلة الحالية.</p> :
+          <ul className="reconciliation-groups" style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+            {data.groups.map((group, index) => <li key={index} className="surface-card" style={{ marginBlock: '8px', overflowWrap: 'anywhere' }}>
+              <p className="warning-note">{group.evidence}</p>
+              <div className="usage-details">
+                <Metric title="معرف الجلسة" value={group.sessionId} />
+                <Metric title="NAS" value={group.nasIp} />
+                <Metric title="بداية الجلسة (UTC)" value={group.startedAt} />
+                <Metric title="عدد السجلات" value={group.rows} />
+                <Metric title="المفتوحة" value={group.openRows} />
+                <Metric title="الشاذة" value={group.anomalousRows} />
+                <Metric title="الرفع الخام" value={group.rawUpload} />
+                <Metric title="التنزيل الخام" value={group.rawDownload} />
+              </div>
+            </li>)}
+          </ul>}
+      </>}
+  </section>;
 }
 
 /** Visual-only React 19 report. Authenticated API, CSRF and request ordering
@@ -91,5 +127,6 @@ export function UsageReport() {
     </div>
     <p role="note" className="warning-note">{report.warning}</p>
     <p className="section-note">الأرقام استرشادية من radacct وليست رصيدا نهائيا أو دليلا على الاتصال الحي.</p>
+    <ReconciliationEvidence data={report.reconciliation} />
   </div>;
 }
