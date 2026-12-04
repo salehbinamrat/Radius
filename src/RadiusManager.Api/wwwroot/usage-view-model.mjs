@@ -32,7 +32,15 @@ export function buildUsageViewSnapshot(username, result) {
     anomalousSessions: displayCount(result.anomalousSessions),
     duplicateCandidateGroups: displayCount(result.duplicateCandidateGroups),
     observedNas: displayCount(result.observedNas),
-    finality: result.reportIsFinal === true && displayCount(result.duplicateCandidateGroups) === '0'
+    // Mirror LabUsageReport.IsClosedAndUnanomalous; contradictory or missing
+    // evidence is never a closed report, even if reportIsFinal is true.
+    finality: result.reportIsFinal === true
+      && displayCount(result.sessions) !== '—' && displayCount(result.sessions) !== '0'
+      && displayCount(result.openSessions) === '0'
+      && displayCount(result.staleSessions) === '0'
+      && displayCount(result.anomalousSessions) === '0'
+      && displayCount(result.duplicateCandidateGroups) === '0'
+      && result.billingVerified === false && result.quotaEnforced === false
       ? 'مغلق شكليا' : 'غير نهائي',
     warning: typeof result.warning === 'string' && result.warning.trim()
       ? result.warning : 'النتيجة استرشادية ولا تُستخدم لحساب الرصيد.',
