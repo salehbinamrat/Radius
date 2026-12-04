@@ -34,6 +34,12 @@ if [[ "$FIXTURE_MODE" == acct-docker-failure ]]; then
   printf 'Docker stderr: %s\\n' "$FIXTURE_PASSWORD" >&2
   exit 99
 fi
+# Both the producer and client must receive complete regular-file input.
+[[ -f /proc/self/fd/0 ]]
+case "$FIXTURE_MODE" in
+  acct-input-dropped) exec bash -c "$command" "${@:8}" </dev/null ;;
+  acct-input-truncated) head -c 10 | bash -c "$command" "${@:8}"; exit $? ;;
+esac
 exec bash -c "$command" "${@:8}"
 """)
             client = fakebin / "radclient"
@@ -43,6 +49,7 @@ set -euo pipefail
 [[ "$1 $2 $3 $4 $5 $6" == '-x -r 1 -t 3 -S' ]]
 [[ "$(stat -c %a "$7")" == 600 ]]
 [[ "$(cat "$7")" == "$FIXTURE_SECRET" ]]
+[[ -f /proc/self/fd/0 ]]
 payload=$(cat)
 if [[ "$FIXTURE_MODE" == acct-* ]]; then
   [[ "$8 ${9} ${10}" == '-s 127.0.0.1:1813 acct' ]]
@@ -60,6 +67,7 @@ if [[ "$FIXTURE_MODE" == acct-* ]]; then
     acct-missing-summary) printf 'Received Accounting-Response Id 1\\n' ;;
     acct-lost-summary) printf 'Received Accounting-Response Id 1\\n Accepted : 1\\n Rejected : 0\\n Lost : 1\\n Passed filter : 1\\n Failed filter : 0\\n' ;;
     acct-diagnostic) printf 'Expected Accounting-Response\\n' ;;
+    acct-no-request) printf 'Packet summary:\\n Accepted : 0\\n Rejected : 0\\n Lost : 0\\n Passed filter : 0\\n Failed filter : 0\\n' ;;
     acct-duplicate) printf 'Received Accounting-Response Id 1\\nReceived Accounting-Response Id 2\\n' ;;
     acct-wrong) printf 'Received Access-Accept Id 1\\n' ;;
     acct-failure) printf 'Received Accounting-Response Id 1\\n'; exit 1 ;;
@@ -99,6 +107,11 @@ esac
                     ("reject", "Access-Accept", "", False),
                     ("acct-ok", "Accounting-Response", "", True),
                     ("acct-diagnostic", "Accounting-Response", "", False),
+                    ("acct-no-request", "Accounting-Response", "", False),
+                    ("acct-input-dropped", "Accounting-Response", "", False),
+                    ("acct-input-truncated", "Accounting-Response", "", False),
+                    ("acct-input-empty", "Accounting-Response", "", False),
+                    ("acct-input-dropped", "observe", "", False),
                     ("acct-duplicate", "Accounting-Response", "", False),
                     ("acct-wrong", "Accounting-Response", "", False),
                     ("acct-failure", "Accounting-Response", "", False),
@@ -134,9 +147,12 @@ esac
                         args = ["bash", "-c", 'set -euo pipefail; source "$1"; lab_radius_pap "$2" "$3" "$4" "$5"',
                                 "bash", str(HELPER), "lab_0123456789ab", password, expected, rate]
                         packet = None
+                    if mode == "acct-input-empty":
+                        packet = b""
                     result = subprocess.run(args, input=packet, env=env,
                                             capture_output=True, timeout=10)
-                    self.assertEqual(marker.is_file(), mode != "acct-docker-failure")
+                    self.assertEqual(marker.is_file(), mode not in (
+                        "acct-docker-failure", "acct-input-dropped", "acct-input-truncated", "acct-input-empty"))
                     self.assertEqual(result.returncode == 0, ok)
                     if expected == "observe" and ok:
                         self.assertEqual(result.stdout, b"NO_REPLY\n" if mode == "acct-no-reply" else b"ACK\n")
@@ -153,6 +169,10 @@ esac
                             "acct-mixed": "RESPONSE_HEADER_MULTIPLE", "acct-no-reply": "NO_REPLY",
                             "acct-bad-verify": "RESPONSE_VERIFICATION_FAILED",
                             "acct-docker-failure": "CONTAINER_OR_TRANSPORT_FAILED",
+                            "acct-no-request": "CLIENT_NO_REQUEST",
+                            "acct-input-dropped": "REQUEST_LENGTH_MISMATCH",
+                            "acct-input-truncated": "REQUEST_LENGTH_MISMATCH",
+                            "acct-input-empty": "REQUEST_EMPTY",
                             "acct-stderr-header": "RESPONSE_HEADER_MISSING",
                             "acct-missing-summary": "ACCOUNTING_SUMMARY_INVALID",
                             "acct-lost-summary": "ACCOUNTING_SUMMARY_INVALID",

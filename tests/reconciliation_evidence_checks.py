@@ -1,0 +1,28 @@
+from pathlib import Path
+import subprocess
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+class ReconciliationEvidenceChecks(unittest.TestCase):
+    def test_read_only_bounded_and_scoped(self):
+        s = (ROOT / "src/RadiusManager.Api/LabReconciliationEndpoints.cs").read_text()
+        self.assertEqual(s.count("ExecuteReaderAsync(ct)"), 1)
+        for marker in ("LEFT JOIN LATERAL", "a.username=l.username", "l.username=@name",
+                       "GROUP BY a.nasipaddress,a.acctsessionid,a.acctstarttime",
+                       "HAVING COUNT(*) > 1", "LIMIT 101", "PageLimit = 100",
+                       "identical-closed-snapshots", "mixed-or-incomplete-snapshots",
+                       "reconciliationApplied = false", "billingVerified = false",
+                       "quotaEnforced = false"):
+            self.assertIn(marker, s)
+        for keyword in ("MapPost", "MapPut", "MapDelete", "ExecuteNonQuery", "DELETE FROM", "UPDATE public", "INSERT INTO"):
+            self.assertNotIn(keyword, s)
+        self.assertIn("api.MapLabReconciliationEndpoints()",
+                      (ROOT / "src/RadiusManager.Api/LabUsageEndpoints.cs").read_text())
+        script = ROOT / "scripts/accounting-smoke.sh"
+        subprocess.run(["bash", "-n", str(script)], check=True)
+        for marker in ("check_no_candidates", "verify_evidence mixed-or-incomplete-snapshots 2 300 600",
+                       "verify_evidence mixed-or-incomplete-snapshots 1 400 800",
+                       "verify_evidence identical-closed-snapshots 0 600 1200",
+                       "ACCOUNTING_RECONCILIATION_EVIDENCE_PASS"):
+            self.assertIn(marker, script.read_text())
