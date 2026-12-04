@@ -84,6 +84,9 @@ else:
             if fault == "totals": result = "2|2|300|600"
         elif fault == "keys" and "acctsessionid IN" not in body: result = "2|1"
         print(result)
+    elif "acctuniqueid=md5(" in body:
+        sid = next(x.split("=",1)[1] for x in args if x.startswith("session_id="))
+        print(sum(r[1] == sid for r in rows.values()) if fault != "literal_hash" else 0)
     elif "SELECT count(*)" in body:
         print(1 if fault == "occupied" else len(rows))
     else:
@@ -98,10 +101,10 @@ class AccountingClassChecks(unittest.TestCase):
         for fault, code, error in (
                 ("", 0, ""), ("outside", 2, "outside disposable CI"),
                 ("occupied", 1, "identity already in use"),
-                ("transport", 1, "transport failed"), ("late_transport", 1, "current_rows|original_rows|distinct_keys=0|2|2"),
+                ("literal_hash", 1, "Class literal hash regression failed"), ("transport", 1, "transport failed"), ("late_transport", 1, "current_rows|original_rows|distinct_keys=0|2|2"),
                 ("reuse_transport", 1, "current_rows|original_rows|distinct_keys=0|1|1"),
                 ("reuse_transport_unresponsive", 1, "current_rows|original_rows|distinct_keys=0|1|1"),
-                ("reuse_collision", 1, "snapshot differs"), ("collision", 1, "snapshot differs"),
+                ("reuse_collision", 1, "Class reused literal hash regression failed"), ("collision", 1, "snapshot differs"),
                 ("replay", 1, "snapshot differs"), ("scope", 1, "snapshot differs"),
                 ("keys", 1, "distinct key control failed"),
                 ("class_loss", 1, "snapshot differs"),

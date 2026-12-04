@@ -44,7 +44,7 @@ COPY source-command.sh /usr/local/bin/freeradius
 COPY prepare-native.sh /usr/local/bin/prepare-native.sh
 COPY accounting-policy.py /tmp/accounting-policy.py
 RUN chmod 755 /usr/local/bin/freeradius /usr/local/bin/prepare-native.sh \
-    && python3 /tmp/accounting-policy.py /opt/etc/raddb/mods-config/sql/main/postgresql/queries.conf \
+    && python3 /tmp/accounting-policy.py /opt/etc/raddb/mods-config/sql/main/postgresql/queries.conf /opt/etc/raddb/policy.d/accounting \
     && rm /tmp/accounting-policy.py \
     && bash /usr/local/bin/prepare-native.sh \
     && ln -s /opt/etc/raddb /etc/raddb \
