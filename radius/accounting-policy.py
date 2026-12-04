@@ -132,11 +132,41 @@ def transform(source):
     return source
 
 
-def apply(path):
+def transform_class_identity(source):
+    # Pinned upstream xlat_fmt_to_ref trims leading whitespace and treats
+    # a leading ampersand as an attribute reference. An expanded Class
+    # payload starting with '&' is data, not an attribute name. Preserve
+    # the exact legacy expression for every ordinary token; repair only
+    # the ambiguous literal path. Tmp-String-9 is already owned and cleared
+    # by acct_unique. Do not rewrite existing stored identities.
+    old = ('\t\tupdate request {\n'
+           '\t\t\t&Acct-Unique-Session-Id := "%{md5:%{string:&Tmp-Octets-9},%{Acct-Session-ID}}"\n'
+           '\t\t}\n')
+    # The pinned policy must still initialize and clear its temporary value.
+    if (source.count(old) != 1
+            or source.count('&Tmp-Octets-9 = "0x%{1}"') != 1
+            or source.count("&Tmp-String-9 !* ANY") != 2
+            or source.count('acct_unique {') != 1):
+        raise ValueError("Unexpected native Class identity layout")
+    replacement = (
+        '\t\tif ("%{string:&Tmp-Octets-9}" =~ /^[[:space:]]*&/) {\n'
+        '\t\t\tupdate request {\n'
+        '\t\t\t\t&Tmp-String-9 := "%{string:&Tmp-Octets-9},%{Acct-Session-ID}"\n'
+        '\t\t\t}\n'
+        '\t\t\tupdate request {\n'
+        '\t\t\t\t&Acct-Unique-Session-Id := "%{md5:&Tmp-String-9}"\n'
+        '\t\t\t}\n'
+        '\t\t}\n'
+        '\t\telse {\n' + ''.join('\t' + line for line in old.splitlines(keepends=True))
+        + '\t\t}\n')
+    return source.replace(old, replacement, 1)
+
+
+def apply(path, transformer=transform):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("Expected regular native query file")
-    result = transform(path.read_text(encoding="utf-8"))
+    result = transformer(path.read_text(encoding="utf-8"))
     fd, tmp = tempfile.mkstemp(prefix=".acct-policy-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
@@ -152,3 +182,6 @@ def apply(path):
 if __name__ == "__main__":
     apply(Path(sys.argv[1]))
     print("Monotonic PostgreSQL accounting query policy applied")
+    if len(sys.argv) == 3:
+        apply(Path(sys.argv[2]), transform_class_identity)
+        print("Class literal identity compatibility guard applied")

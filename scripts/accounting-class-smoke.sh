@@ -15,7 +15,9 @@ other_user="lab_$(openssl rand -hex 6)"
 [[ "$other_user" =~ ^lab_[a-f0-9]{12}$ && "$other_user" != "$username" ]]
 session_id="class_$(openssl rand -hex 8)"
 # Upstream Class prefix 'ai:' encoded as hex, followed by 16 random bytes.
-class_a="0x61693a$(openssl rand -hex 16)"
+# Deterministic regression: the 16-byte token is '&abcdefghijklmno'.
+# A literal beginning with '&' must not be interpreted as an attribute name.
+class_a="0x61693a266162636465666768696a6b6c6d6e6f"
 class_b="0x61693a$(openssl rand -hex 16)"
 [[ "$username" =~ ^lab_[a-f0-9]{12}$ && "$session_id" =~ ^class_[a-f0-9]{16}$ ]]
 [[ "$class_a" =~ ^0x61693a[a-f0-9]{32}$ && "$class_b" =~ ^0x61693a[a-f0-9]{32}$ && "$class_a" != "$class_b" ]]
@@ -124,6 +126,11 @@ check() {
 }
 # Same user, NAS, port and Acct-Session-Id, but two independent Class values.
 send_packet "$class_a" Start 0 0 0 0
+[[ "$(sql <<'SQL'
+SELECT count(*) FROM radacct WHERE username=:'username' AND acctsessionid=:'session_id'
+ AND acctuniqueid=md5('&abcdefghijklmno,'||acctsessionid);
+SQL
+)" == 1 ]] || { echo 'Class literal hash regression failed' >&2; exit 1; }
 send_packet "$class_a" Interim-Update 60 60 100 200
 send_packet "$class_a" Stop 120 120 200 400
 first="$session_id|192.0.2.243|0|120|120|120|200|400"
@@ -132,6 +139,12 @@ check "$first"
 # scope mismatches. Keep the original late-reuse and Class-loss checks below.
 session_id="$reuse_session_id"
 send_packet "$class_a" Start 600 0 0 0
+[[ "$(sql <<'SQL'
+SELECT count(*) FROM radacct WHERE username=:'username' AND acctsessionid=:'session_id'
+ AND acctuniqueid=md5('&abcdefghijklmno,'||acctsessionid);
+SQL
+)" == 1 ]] || { echo 'Class reused literal hash regression failed' >&2; exit 1; }
+echo 'CLASS_LITERAL_HASH_REGRESSION_PASS distinct_session_ids=2'
 check "$session_id|192.0.2.243|600|600|NULL|0|0|0"
 send_packet "$class_a" Stop 660 60 40 80
 check "$session_id|192.0.2.243|600|660|660|60|40|80"

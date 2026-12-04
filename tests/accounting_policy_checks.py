@@ -99,3 +99,18 @@ class AccountingPolicyChecks(unittest.TestCase):
                        "FALLING_UPLOAD_ONLY", "FALLING_DOWNLOAD_ONLY", "FALLING_DURATION_ONLY",
                        "DUPLICATE_INTERIM", "OLD_STOP_HIGH_COUNTERS_OPEN"):
             self.assertIn(marker, smoke)
+
+
+class ClassIdentityPolicyChecks(unittest.TestCase):
+    def test_literal_guard_preserves_normal_formula_and_rejects_drift(self):
+        old = '\t\tupdate request {\n\t\t\t&Acct-Unique-Session-Id := "%{md5:%{string:&Tmp-Octets-9},%{Acct-Session-ID}}"\n\t\t}\n'
+        source = ('acct_unique {\n&Tmp-Octets-9 = "0x%{1}"\n' + old
+                  + '&Tmp-String-9 !* ANY\n}\ninsert_acct_class {\n&Tmp-String-9 !* ANY\n}\n')
+        result = policy.transform_class_identity(source)
+        self.assertIn('if ("%{string:&Tmp-Octets-9}" =~ /^[[:space:]]*&/)', result)
+        self.assertEqual(result.count('%{md5:%{string:&Tmp-Octets-9},%{Acct-Session-ID}}'), 1)
+        self.assertEqual(result.count('%{md5:&Tmp-String-9}'), 1)
+        self.assertEqual(result.count('&Tmp-String-9 !* ANY'), 2)
+        for broken in (source.replace('md5:', 'sha1:'), source + old, result):
+            with self.assertRaises(ValueError):
+                policy.transform_class_identity(broken)
