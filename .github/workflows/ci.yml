@@ -182,7 +182,10 @@ jobs:
           LAB_INCIDENT_FAILURE_ACK: isolated-ci
         run: bash scripts/incident-recovery-smoke.sh
       - run: bash scripts/lab-account-smoke.sh
-      - run: bash scripts/accounting-smoke.sh
+      - name: Verify usage report and real synthetic Class-loss packets
+        env:
+          LAB_CLASS_REPORT_ACK: isolated-ci
+        run: bash scripts/accounting-smoke.sh --wire-class-loss
       - run: bash scripts/accounting-wire-smoke.sh
       - name: 'A02.02 accounting order strict acceptance (not billing certification)'
         env:
