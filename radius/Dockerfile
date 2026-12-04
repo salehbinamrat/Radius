@@ -12,6 +12,7 @@ RUN set -eu; apk update; apk add git gcc make libc-dev talloc-dev linux-headers 
         apk info --exists "$pkg"; \
     done
 WORKDIR /usr/local/src/repositories/freeradius-server
+COPY radclient-deadline.py /tmp/radclient-deadline.py
 RUN set -eu; \
     revision=00abf778c6c0af0320879c2b1ade9cf252a42506; \
     sim_fix=8e8a991c040cbb30f21f928f2b406c702e171b2e; \
@@ -23,11 +24,15 @@ RUN set -eu; \
     test "$(git rev-parse HEAD)" = "$revision"; \
     git merge-base --is-ancestor "$sim_fix" "$revision"; \
     git merge-base --is-ancestor "$fast_fix" "$revision"; \
+    python3 /tmp/radclient-deadline.py src/main/radclient.c; \
+    git diff --check -- src/main/radclient.c; \
+    test "$(git diff --name-only)" = src/main/radclient.c; \
     ./configure --disable-developer --prefix=/opt; \
     make -j2; make install; rm /opt/lib/*.a; \
     mkdir -p /opt/share/radius-build; \
     printf '%s\n' "$revision" > /opt/share/radius-build/revision; \
     printf '%s\n' "$sim_fix" "$fast_fix" > /opt/share/radius-build/verified-fixes; \
+    sha256sum /tmp/radclient-deadline.py | cut -d ' ' -f1 > /opt/share/radius-build/local-radclient-patch-sha256; \
     apk info -v | sort > /opt/share/radius-build/build-packages
 
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
