@@ -35,14 +35,33 @@ lab_radius_exchange() {
   local result rc=0
   # Only fixed diagnostic tokens may cross the container boundary. Never
   # forward radclient output (which may contain credentials) or Docker stderr.
-  result=$(docker compose exec -T radius bash -c '
+  result=$(
+    # Stage the complete request before starting Docker. A finite regular
+    # file avoids racing a live producer through concurrent exec streams.
+    # Byte counts are nonsecret; never put packet data or a digest in argv.
+    set +x
+    umask 077
+    packet_file=$(mktemp) || { printf 'REQUEST_FILE_FAILED\n'; exit 1; }
+    trap 'rm -f -- "$packet_file"' EXIT
+    cat >"$packet_file" || { printf 'REQUEST_READ_FAILED\n'; exit 1; }
+    bytes=$(wc -c <"$packet_file") || { printf 'REQUEST_READ_FAILED\n'; exit 1; }
+    read -r bytes <<<"$bytes"
+    [[ "$bytes" =~ ^[0-9]+$ && "$bytes" -gt 0 ]] || { printf 'REQUEST_EMPTY\n'; exit 1; }
+    docker compose exec -T radius bash -c '
     set +x
     set -euo pipefail
     umask 077
     fail() { printf "%s\n" "$1"; exit 1; }
     secret_file=$(mktemp) || fail SECRET_FILE_FAILED
-    trap "rm -f -- \"\$secret_file\" \"\${error_file:-}\"" EXIT
+    trap "rm -f -- \"\$secret_file\" \"\${error_file:-}\" \"\${request_file:-}\"" EXIT
     error_file=$(mktemp) || fail SECRET_FILE_FAILED
+    request_file=$(mktemp) || fail REQUEST_FILE_FAILED
+    # Read to EOF before invoking radclient. It can exit zero with no
+    # packets, which is not evidence of an authenticated response.
+    timeout 5s cat >"$request_file" || fail REQUEST_READ_FAILED
+    actual=$(wc -c <"$request_file") || fail REQUEST_READ_FAILED
+    read -r actual <<<"$actual"
+    [[ "$5" =~ ^[0-9]+$ && "$5" -gt 0 && "$actual" == "$5" ]] || fail REQUEST_LENGTH_MISMATCH
     bash /opt/radius/radius_secret_input.sh RADIUS_SECRET >"$secret_file" || fail SECRET_READ_FAILED
     case "$3" in
       auth) port=1812 ;;
@@ -54,7 +73,7 @@ lab_radius_exchange() {
     if [[ "$3" == acct ]]; then summary=(-s); fi
     # Header/summary checks use stdout only; a diagnostic on stderr cannot
     # create a valid packet header or interleave with one.
-    reply=$(LC_ALL=C timeout 5s radclient -x -r 1 -t 3 -S "$secret_file" "${summary[@]}" "127.0.0.1:$port" "$3" 2>"$error_file") || rc=$?
+    reply=$(LC_ALL=C timeout 5s radclient -x -r 1 -t 3 -S "$secret_file" "${summary[@]}" "127.0.0.1:$port" "$3" <"$request_file" 2>"$error_file") || rc=$?
     diagnostics=$(cat "$error_file") || fail CLIENT_FAILED
     combined=$(printf "%s\n%s" "$reply" "$diagnostics")
     if grep -Eiq "verification failed|decode failed|invalid (response )?authenticator|Received bad packet|Received reply to request we did not send" <<<"$combined"; then
@@ -83,6 +102,18 @@ lab_radius_exchange() {
     # Require a single actual received response, not the client diagnostic
     # "Expected Access-Accept got Access-Reject".
     count=$(grep -Ec "^Received (Access-(Accept|Reject|Challenge)|Accounting-Response)([[:space:]]|$)" <<<"$reply") || true
+    if [[ "$count" == 0 && "$3" == acct && "$rc" == 0 ]]; then
+      # The client reports zero for every counter when no request was sent.
+      # Distinguish that condition without accepting any missing header.
+      zero_summary=1
+      for field in Accepted Rejected Lost "Passed filter" "Failed filter"; do
+        if [[ $(grep -Ec "^[[:space:]]*$field[[:space:]]*:" <<<"$reply") != 1 ]] ||
+           ! grep -Eq "^[[:space:]]*$field[[:space:]]*:[[:space:]]*0[[:space:]]*$" <<<"$reply"; then
+          zero_summary=0
+        fi
+      done
+      if (( zero_summary )); then fail CLIENT_NO_REQUEST; fi
+    fi
     [[ "$count" != 0 ]] || fail RESPONSE_HEADER_MISSING
     [[ "$count" == 1 ]] || fail RESPONSE_HEADER_MULTIPLE
     grep -Eq "^Received $1([[:space:]]|$)" <<<"$reply" || fail RESPONSE_TYPE_INVALID
@@ -98,10 +129,11 @@ lab_radius_exchange() {
       grep -Eq "^[[:space:]]*Mikrotik-Rate-Limit[[:space:]]*=[[:space:]]*\"?$2\"?[[:space:]]*$" <<<"$reply" || fail RATE_LIMIT_INVALID
     fi
     if [[ "$4" == observe ]]; then printf "ACK\n"; fi
-  ' bash "$expected" "$rate" "$mode" "$observation" 2>/dev/null) || rc=$?
+    ' bash "$expected" "$rate" "$mode" "$observation" "$bytes" <"$packet_file" 2>/dev/null
+  ) || rc=$?
   if [[ "$rc" != 0 ]]; then
     case "$result" in
-      SECRET_FILE_FAILED|SECRET_READ_FAILED|CLIENT_TIMEOUT|RESPONSE_VERIFICATION_FAILED|NO_REPLY|CLIENT_FAILED|RESPONSE_HEADER_MISSING|RESPONSE_HEADER_MULTIPLE|ACCOUNTING_SUMMARY_INVALID|RESPONSE_TYPE_INVALID|RATE_LIMIT_INVALID) ;;
+      REQUEST_FILE_FAILED|REQUEST_READ_FAILED|REQUEST_EMPTY|REQUEST_LENGTH_MISMATCH|CLIENT_NO_REQUEST|SECRET_FILE_FAILED|SECRET_READ_FAILED|CLIENT_TIMEOUT|RESPONSE_VERIFICATION_FAILED|NO_REPLY|CLIENT_FAILED|RESPONSE_HEADER_MISSING|RESPONSE_HEADER_MULTIPLE|ACCOUNTING_SUMMARY_INVALID|RESPONSE_TYPE_INVALID|RATE_LIMIT_INVALID) ;;
       *) result=CONTAINER_OR_TRANSPORT_FAILED ;;
     esac
     printf 'LAB_RADIUS_EXCHANGE_FAILED mode=%s reason=%s\n' "$mode" "$result" >&2

@@ -310,10 +310,14 @@ recovery_worker() {
   local worker="$1" j sid
   for j in 1 2; do
     sid="$session_prefix-$worker-$j"
-    lab_radius_pap "$recovery_user" "$recovery_pass" Access-Accept || return 1
-    wire "$sid" Start 240 0 0 0 || return 1
-    wire "$sid" Interim-Update 300 60 100 200 || return 1
-    wire "$sid" Stop 360 120 200 400 || return 1
+    lab_radius_pap "$recovery_user" "$recovery_pass" Access-Accept ||
+      { printf 'RECOVERY_WORKER_FAILED worker=%s cycle=%s stage=PAP\n' "$worker" "$j" >&2; return 1; }
+    wire "$sid" Start 240 0 0 0 ||
+      { printf 'RECOVERY_WORKER_FAILED worker=%s cycle=%s stage=Start\n' "$worker" "$j" >&2; return 1; }
+    wire "$sid" Interim-Update 300 60 100 200 ||
+      { printf 'RECOVERY_WORKER_FAILED worker=%s cycle=%s stage=Interim\n' "$worker" "$j" >&2; return 1; }
+    wire "$sid" Stop 360 120 200 400 ||
+      { printf 'RECOVERY_WORKER_FAILED worker=%s cycle=%s stage=Stop\n' "$worker" "$j" >&2; return 1; }
   done
 }
 pids=()
