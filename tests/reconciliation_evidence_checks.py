@@ -24,5 +24,7 @@ class ReconciliationEvidenceChecks(unittest.TestCase):
         for marker in ("check_no_candidates", "verify_evidence mixed-or-incomplete-snapshots 2 300 600",
                        "verify_evidence mixed-or-incomplete-snapshots 1 400 800",
                        "verify_evidence identical-closed-snapshots 0 600 1200",
-                       "ACCOUNTING_RECONCILIATION_EVIDENCE_PASS"):
+                       "ACCOUNTING_RECONCILIATION_EVIDENCE_PASS",
+                       "verify_reconciliation_boundary 100", "verify_reconciliation_boundary 99",
+                       "ACCOUNTING_RECONCILIATION_BOUNDARY_PASS"):
             self.assertIn(marker, script.read_text())
