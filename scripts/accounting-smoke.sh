@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
-# Test-only SQL fixture for the canonical radacct snapshot across two NASes.
-# This exercises the report, NOT actual RouterOS accounting or quota enforcement.
+# Test-only SQL and optional isolated wire fixture for the canonical usage report.
+# This does NOT exercise actual RouterOS or quota enforcement.
+set +x
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+case "${1:-}" in
+  "") [[ "$#" == 0 && "${GITHUB_ACTIONS:-}" != true ]] || { echo 'CI requires wire acceptance' >&2; exit 1; }; wire_class=0 ;;
+  --wire-class-loss)
+    [[ "$#" == 1 && "${CI:-}" == true && "${GITHUB_ACTIONS:-}" == true && "${LAB_CLASS_REPORT_ACK:-}" == isolated-ci ]] || {
+      echo 'Isolated Class report acknowledgement required' >&2; exit 1;
+    }
+    docker compose config --format json | python3 scripts/validate_lab_compose.py
+    wire_class=1 ;;
+  *) echo 'Unknown accounting report argument' >&2; exit 1 ;;
+esac
 [[ -f .env ]] || { echo 'Run scripts/setup.sh first' >&2; exit 1; }
 set -a; source .env; set +a
 : "${ADMIN_USER:?}" "${ADMIN_PASSWORD:?}"
@@ -151,6 +162,89 @@ DELETE FROM radacct WHERE username=:'username' AND acctuniqueid IN
 SQL
 verify 0 1000 3000 0 1
 echo 'ACCOUNTING_DUPLICATE_CANDIDATE_REPORT_PASS groups=1 controls=2 raw_totals_preserved=true billing_ready=false'
+
+if (( wire_class )); then
+  source scripts/lab-radius-pap.sh
+  sid="report_$(openssl rand -hex 8)"
+  # Encode printable synthetic payloads as binary Class, not a secret.
+  new_token() {
+    local payload
+    payload=$(openssl rand -hex 8) || return 1
+    [[ "$payload" =~ ^[a-f0-9]{16}$ ]] || return 1
+    printf '0x61693a'
+    printf '%s' "$payload" | od -An -v -tx1 | tr -d '[:space:]'
+  }
+  class_a=$(new_token)
+  class_b=$(new_token)
+  [[ "$sid" =~ ^report_[a-f0-9]{16}$ && "$class_a" =~ ^0x61693a[a-f0-9]{32}$ &&
+     "$class_b" =~ ^0x61693a[a-f0-9]{32}$ && "$class_a" != "$class_b" ]]
+  base=$(($(date +%s)-240))
+  wire_report() {
+    local token="$1" stage="$2" offset="$3" duration="$4" up="$5" down="$6"
+    {
+      printf 'User-Name = "%s"\nAcct-Session-Id = "%s"\n' "$username" "$sid"
+      if [[ -n "$token" ]]; then printf 'Class = %s\n' "$token"; fi
+      printf 'NAS-IP-Address = 192.0.2.246\nNAS-Port = 9\n'
+      printf 'Acct-Status-Type = %s\nEvent-Timestamp = %s\n' "$stage" "$((base+offset))"
+      printf 'Acct-Session-Time = %s\nAcct-Input-Octets = %s\nAcct-Output-Octets = %s\n' "$duration" "$up" "$down"
+    } | lab_radius_accounting
+  }
+  verify_class_report() {
+    curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" "$API/lab-accounts/$username/usage" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+user=sys.argv[1]
+sessions,active,groups,up,down,final=map(int,sys.argv[2:])
+expected={"username":user,"sessions":sessions,"openSessions":active,
+          "duplicateCandidateGroups":groups,"uploadBytes":up,"downloadBytes":down,
+          "totalBytes":up+down,"observedNas":3,"staleSessions":0,"anomalousSessions":0,
+          "reportIsFinal":bool(final),"billingVerified":False,"quotaEnforced":False}
+for key,value in expected.items():
+    assert r[key]==value, (key,r[key],value)
+assert ("تكرارها" in r["warning"]) == (groups>0)
+' "$username" "$@"
+  }
+  # First prove independent cycles with the same NAS/session ID are not
+  # duplicate candidates when their starts differ.
+  wire_report "$class_a" Start 0 0 0 0
+  wire_report "$class_a" Stop 30 30 50 70
+  verify_class_report 3 0 0 1050 3070 1
+  wire_report "$class_b" Start 60 0 0 0
+  wire_report "$class_b" Interim-Update 90 30 100 200
+  verify_class_report 4 1 0 1150 3270 0
+  # Dropping Class creates another cumulative snapshot for the second cycle.
+  wire_report "" Interim-Update 120 60 200 400
+  verify_class_report 5 2 1 1350 3670 0
+  wire_report "" Stop 150 90 300 600
+  verify_class_report 5 1 1 1450 3870 0
+  wire_report "$class_b" Stop 150 90 300 600
+  verify_class_report 5 0 1 1650 4270 0
+  wire_report "$class_b" Stop 150 90 300 600
+  verify_class_report 5 0 1 1650 4270 0
+  # Verify actual keys and the exact cumulative snapshots. Equal totals
+  # alone are insufficient; independent cycle data must remain intact.
+  wire_rows=$(docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -U radius -d radius \
+      -v username="$username" -v sid="$sid" -v base="$base" <<'SQL'
+SELECT count(*)::text||'|'||count(DISTINCT acctuniqueid)::text||'|'||
+ count(*) FILTER (WHERE extract(epoch from acctstarttime)::bigint=:'base'::bigint
+   AND extract(epoch from acctstoptime)::bigint=:'base'::bigint+30
+   AND acctsessiontime=30 AND acctinputoctets=50 AND acctoutputoctets=70)::text||'|'||
+ count(*) FILTER (WHERE extract(epoch from acctstarttime)::bigint=:'base'::bigint+60
+   AND extract(epoch from acctstoptime)::bigint=:'base'::bigint+150
+   AND acctsessiontime=90 AND acctinputoctets=300 AND acctoutputoctets=600)::text
+FROM radacct WHERE username=:'username' AND acctsessionid=:'sid'
+ AND nasipaddress='192.0.2.246'::inet;
+SQL
+)
+  [[ "$wire_rows" == '3|3|1|2' ]] || { echo 'Class report wire snapshots differ' >&2; exit 1; }
+  docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius \
+      -v username="$username" -v sid="$sid" <<'SQL' >/dev/null
+DELETE FROM radacct WHERE username=:'username' AND acctsessionid=:'sid'
+ AND nasipaddress='192.0.2.246'::inet;
+SQL
+  verify 0 1000 3000 0 1
+  echo 'ACCOUNTING_CLASS_WIRE_REPORT_PASS stages=6 independent_cycles=2 duplicate_groups=1 raw_totals_preserved=true billing_ready=false quota_enforced=false'
+fi
 
 code=$(curl -sS -o /dev/null -w '%{http_code}' "$API/lab-accounts/$username/usage")
 [[ "$code" == 401 ]] || { echo 'Accounting endpoint missing auth' >&2; exit 1; }
