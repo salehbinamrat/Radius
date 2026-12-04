@@ -177,6 +177,10 @@ jobs:
         env:
           LAB_SERVICE_HISTORY_ACK: isolated-ci
         run: bash scripts/service-history-smoke.sh
+      - name: Pinned radclient single-attempt deadline acceptance
+        env:
+          LAB_RADCLIENT_DEADLINE_ACK: isolated-ci
+        run: bash scripts/radclient-deadline-smoke.sh
       - name: 'Isolated PostgreSQL incident, restart and recovery acceptance'
         env:
           LAB_INCIDENT_FAILURE_ACK: isolated-ci
