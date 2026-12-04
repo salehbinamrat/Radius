@@ -74,6 +74,8 @@ source scripts/lab-radius-pap.sh
 recovery_user="lab_$(openssl rand -hex 6)"
 recovery_pass=$(openssl rand -hex 24)
 session_prefix="recovery_$(openssl rand -hex 8)"
+outage_class_token="0x61693a$(openssl rand -hex 16)"
+[[ "$outage_class_token" =~ ^0x61693a[a-f0-9]{32}$ ]]
 [[ "$recovery_user" =~ ^lab_[a-f0-9]{12}$ && "$recovery_pass" =~ ^[a-f0-9]{48}$ &&
    "$session_prefix" =~ ^recovery_[a-f0-9]{16}$ ]]
 recovery_sql() {
@@ -87,9 +89,11 @@ identity() {
   docker inspect --format '{{.Id}}|{{.State.StartedAt}}|{{.RestartCount}}' "$cid"
 }
 wire_packet() {
-  local sid="$1" stage="$2" offset="$3" duration="$4" up="$5" down="$6"
+  local sid="$1" stage="$2" offset="$3" duration="$4" up="$5" down="$6" class_token="${7:-}"
+  [[ -z "$class_token" || "$class_token" =~ ^0x61693a[a-f0-9]{32}$ ]] || return 1
   {
     printf 'User-Name = "%s"\nAcct-Session-Id = "%s"\n' "$recovery_user" "$sid"
+    if [[ -n "$class_token" ]]; then printf 'Class = %s\n' "$class_token"; fi
     printf 'NAS-IP-Address = 192.0.2.245\nNAS-Port = 9\n'
     printf 'Acct-Status-Type = %s\nEvent-Timestamp = %s\n' "$stage" "$((base+offset))"
     printf 'Acct-Session-Time = %s\nAcct-Input-Octets = %s\nAcct-Output-Octets = %s\n' "$duration" "$up" "$down"
@@ -128,6 +132,21 @@ check_outage_snapshot() {
   actual=$(outage_snapshot) || return 1
   [[ "$actual" == "$1" ]] || { echo 'OUTAGE_ACCOUNTING_SNAPSHOT_MISMATCH' >&2; return 1; }
 }
+# Keep this fixture distinct from the existing three outage replay sessions.
+check_class_outage_snapshot() {
+  local observed
+  observed=$(recovery_sql <<'SQL'
+SELECT (EXTRACT(EPOCH FROM acctstarttime)::bigint-:'base'::bigint)::text || '|' ||
+       (EXTRACT(EPOCH FROM acctupdatetime)::bigint-:'base'::bigint)::text || '|' ||
+       COALESCE((EXTRACT(EPOCH FROM acctstoptime)::bigint-:'base'::bigint)::text,'NULL') || '|' ||
+       acctsessiontime::text || '|' || acctinputoctets::text || '|' || acctoutputoctets::text
+FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.245'::inet
+ AND acctsessionid=:'prefix'||'-outage-class'
+ORDER BY acctupdatetime, acctuniqueid;
+SQL
+  ) || return 1
+  [[ "$observed" == "$1" ]] || { echo 'OUTAGE_CLASS_SNAPSHOT_MISMATCH' >&2; return 1; }
+}
 wait_archive healthy >/dev/null
 [[ "$(recovery_sql <<'SQL'
 SELECT (SELECT count(*) FROM radcheck WHERE username=:'username')
@@ -161,6 +180,11 @@ for suffix in outage-interim outage-stop; do
 done
 outage_before=$'outage-interim|10|40|NULL|30|10|20\noutage-stop|10|40|NULL|30|10|20'
 check_outage_snapshot "$outage_before"
+wire "$session_prefix-outage-class" Start 360 0 0 0 "$outage_class_token"
+wire "$session_prefix-outage-class" Interim-Update 420 60 100 200 "$outage_class_token"
+class_open='360|420|NULL|60|100|200'
+class_closed='360|540|540|180|300|600'
+check_class_outage_snapshot "$class_open"
 db_before=$(docker compose ps -q db)
 [[ "$db_before" =~ ^[a-f0-9]{12,64}$ ]]
 stopped=1
@@ -172,6 +196,8 @@ incident=$(wait_archive open)
 outage_start=$(outage_observe "$session_prefix-outage-start" Start 70 0 0 0)
 outage_interim=$(outage_observe "$session_prefix-outage-interim" Interim-Update 80 70 100 200)
 outage_stop=$(outage_observe "$session_prefix-outage-stop" Stop 90 80 300 600)
+# Simulate a NAS that omits Class from Stop during the same verified outage.
+class_stop=$(outage_observe "$session_prefix-outage-class" Stop 540 180 300 600)
 docker compose restart api >/dev/null
 wait_archive same "$incident" >/dev/null
 docker compose start db >/dev/null
@@ -254,6 +280,29 @@ DELETE FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.245'::i
 SQL
 check_outage_snapshot ''
 echo 'OUTAGE_ACCOUNTING_REPLAY_PASS packets=3 replays=6 closed_sessions=3 exact_counters=true nas_replay_simulated=true server_buffering_verified=false billing_ready=false'
+
+# Characterize Class loss after recovery, not a reconciliation or billing policy.
+[[ "$class_stop" == NO_REPLY ]] || { echo 'OUTAGE_CLASS_UNSAFE_ACK' >&2; exit 1; }
+check_class_outage_snapshot "$class_open"
+wire "$session_prefix-outage-class" Stop 540 180 300 600
+check_class_outage_snapshot "$class_open"$'\n'"$class_closed"
+wire "$session_prefix-outage-class" Stop 540 180 300 600 "$outage_class_token"
+check_class_outage_snapshot "$class_closed"$'\n'"$class_closed"
+outage_class_totals=$(recovery_sql <<'SQL'
+SELECT count(*)::text || '|' || count(DISTINCT acctuniqueid)::text || '|' ||
+       sum(acctinputoctets)::text || '|' || sum(acctoutputoctets)::text
+FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.245'::inet
+ AND acctsessionid=:'prefix'||'-outage-class';
+SQL
+)
+[[ "$outage_class_totals" == '2|2|600|1200' ]] || { echo 'OUTAGE_CLASS_TOTALS_MISMATCH' >&2; exit 1; }
+[[ "$(identity)" == "$radius_before" ]] || { echo 'RADIUS restarted during Class recovery' >&2; exit 1; }
+recovery_sql <<'SQL' >/dev/null
+DELETE FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.245'::inet
+ AND acctsessionid=:'prefix'||'-outage-class';
+SQL
+check_class_outage_snapshot ""
+echo 'OUTAGE_CLASS_LOSS_CHARACTERIZED rows=2 keys=2 double_count_risk=true billing_ready=false'
 
 # Four independent workers, two complete sessions per worker. Exact SQL
 # snapshots below detect missing writes, duplicate rows, or lost updates.
