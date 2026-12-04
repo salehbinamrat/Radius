@@ -92,5 +92,51 @@ class RadiusSqlRecoveryChecks(unittest.TestCase):
         self.assertIn('outage-start|70|70|NULL|0|0|0', section)
 
 
+    def test_outage_wire_fixture_only_includes_valid_optional_class(self):
+        source = SCRIPT.read_text()
+        function = "wire_packet() {" + source.split("wire_packet() {", 1)[1].split("\nwire() {", 1)[0]
+        driver = "set -eu\nrecovery_user=lab_0123456789ab\nbase=1000\n" + function + '\nwire_packet "$@"'
+        args = ["sid", "Stop", "540", "180", "300", "600"]
+        def packet(*optional):
+            return subprocess.run(["bash", "-c", driver, "fixture", *args, *optional],
+                                  capture_output=True, text=True, check=False)
+        plain = packet()
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("NAS-Port = 9\nAcct-Status-Type = Stop\nEvent-Timestamp = 1540\n", plain.stdout)
+        self.assertNotIn("Class = ", plain.stdout)
+        token = "0x61693a" + "a1" * 16
+        classified = packet(token)
+        self.assertEqual(classified.returncode, 0, classified.stderr)
+        self.assertEqual(classified.stdout.replace(f"Class = {token}\n", ""), plain.stdout)
+        self.assertIn(f"Class = {token}\n", classified.stdout)
+        invalid = packet("not-a-lab-class")
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertEqual(invalid.stdout, "")
+
+    def test_class_loss_characterization_across_recovery_stays_separate(self):
+        source = SCRIPT.read_text()
+        markers = (
+            'wire "$session_prefix-outage-class" Start 360 0 0 0 "$outage_class_token"',
+            'check_class_outage_snapshot "$class_open"',
+            'docker compose stop db',
+            'class_stop=$(outage_observe "$session_prefix-outage-class" Stop 540 180 300 600)',
+            'wait_archive closed "$incident"',
+            '[[ "$class_stop" == NO_REPLY ]]',
+            'wire "$session_prefix-outage-class" Stop 540 180 300 600',
+            "check_class_outage_snapshot \"$class_open\"$'\\n'\"$class_closed\"",
+            'wire "$session_prefix-outage-class" Stop 540 180 300 600 "$outage_class_token"',
+            "check_class_outage_snapshot \"$class_closed\"$'\\n'\"$class_closed\"",
+            "outage_class_totals", "'2|2|600|1200'", "OUTAGE_CLASS_LOSS_CHARACTERIZED",
+            "RADIUS_SQL_AUTOMATIC_RECOVERY_PASS", "docker compose restart radius",
+        )
+        positions = [source.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+        section = source.split("OUTAGE_ACCOUNTING_REPLAY_PASS", 1)[1].split("# Four independent workers", 1)[0]
+        self.assertIn('check_class_outage_snapshot ""', section)
+        self.assertIn('[[ "$(identity)" == "$radius_before" ]]', section)
+        self.assertIn("double_count_risk=true billing_ready=false", section)
+        self.assertIn("AND acctsessionid=:'prefix'||'-outage-class'", section)
+
+
 if __name__ == "__main__":
     unittest.main()
