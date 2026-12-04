@@ -24,7 +24,7 @@ public static class AdminAuthorizationRules
             && LabAccountRules.IsLabUsername(segments[3]) && segments[4] == action;
         bool planUpdate = segments.Length == 4 && segments[1] == "api" && segments[2] == "plans"
             && Guid.TryParseExact(segments[3], "D", out _);
-        bool usageRead = isRead && labAccountAction("usage");
+        bool usageRead = isRead && (labAccountAction("usage") || labAccountAction("reconciliation"));
         if (user.IsInRole("noc-operator"))
             return (isRead && oneOf("/api/summary", "/api/lab-sessions", "/api/nas-drafts", "/api/service-status/radius", "/api/service-status/history", "/api/service-status/alerts", "/api/service-status/incidents")) || usageRead;
         if (user.IsInRole("voucher-operator"))

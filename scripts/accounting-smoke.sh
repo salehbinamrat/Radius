@@ -56,6 +56,18 @@ assert r["reportIsFinal"] is False and r["billingVerified"] is False and r["quot
 ' "$username"
 echo 'Registered laboratory account without sessions returns non-final zero snapshot PASS'
 
+reconciliation="$API/lab-accounts/$username/reconciliation"
+check_no_candidates() {
+  curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" "$reconciliation" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+assert r["username"]==sys.argv[1] and r["groups"]==[],r
+assert r["hasMore"] is False and r["limit"]==100 and r["labOnly"] is True,r
+assert r["reconciliationApplied"] is False and r["billingVerified"] is False and r["quotaEnforced"] is False,r
+' "$username"
+}
+check_no_candidates
+
 # Two separate NAS addresses + two unique sessions. A row stores cumulative,
 # not incremental counters; a repeated Interim-Update updates the same row.
 docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL'
@@ -163,6 +175,36 @@ SQL
 verify 0 1000 3000 0 1
 echo 'ACCOUNTING_DUPLICATE_CANDIDATE_REPORT_PASS groups=1 controls=2 raw_totals_preserved=true billing_ready=false'
 
+# A bounded evidence page must not silently pretend to be complete.
+# 101 distinct groups, two rows per group, all confined to this fixture.
+docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL' >/dev/null
+INSERT INTO radacct
+ (acctsessionid,acctuniqueid,username,nasipaddress,acctstarttime,acctupdatetime,
+  acctstoptime,acctsessiontime,acctinputoctets,acctoutputoctets)
+SELECT 'reconcile-limit-'||g,md5(:'username'||'-reconcile-limit-'||g||'-'||n),
+ :'username','192.0.2.247'::inet,
+ timestamp with time zone '2020-01-01 00:00:00+00'+g*interval '1 second',
+ timestamp with time zone '2020-01-01 00:01:00+00'+g*interval '1 second',
+ timestamp with time zone '2020-01-01 00:01:00+00'+g*interval '1 second',
+ 60,1,2
+FROM generate_series(1,101) g CROSS JOIN generate_series(1,2) n;
+SQL
+curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" "$reconciliation" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+assert r["hasMore"] is True and r["limit"]==100 and len(r["groups"])==100,r
+assert [g["sessionId"] for g in r["groups"]]==["reconcile-limit-"+str(i) for i in range(101,1,-1)]
+assert all(g["rows"]==2 and g["evidence"]=="identical-closed-snapshots" and g["rawUploadBytes"]==2 and g["rawDownloadBytes"]==4 for g in r["groups"])
+assert r["reconciliationApplied"] is False and r["billingVerified"] is False
+'
+docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL' >/dev/null
+DELETE FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.247'::inet
+ AND acctsessionid IN (SELECT 'reconcile-limit-'||g FROM generate_series(1,101) g);
+SQL
+check_no_candidates
+verify 0 1000 3000 0 1
+echo 'ACCOUNTING_RECONCILIATION_PAGE_PASS groups=101 returned=100 has_more=true'
+
 if (( wire_class )); then
   source scripts/lab-radius-pap.sh
   sid="report_$(openssl rand -hex 8)"
@@ -204,6 +246,20 @@ for key,value in expected.items():
 assert ("تكرارها" in r["warning"]) == (groups>0)
 ' "$username" "$@"
   }
+  verify_evidence() {
+    curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" "$reconciliation" | python3 -c '
+import json,sys,ipaddress
+r=json.load(sys.stdin)
+assert r["username"]==sys.argv[1] and r["hasMore"] is False and r["limit"]==100,r
+assert r["labOnly"] is True and r["reconciliationApplied"] is False,r
+assert r["billingVerified"] is False and r["quotaEnforced"] is False,r
+assert len(r["groups"])==1,r
+g=r["groups"][0]
+assert g["sessionId"]==sys.argv[2] and ipaddress.ip_interface(g["nasIp"])==ipaddress.ip_interface("192.0.2.246/32"),g
+assert g["rows"]==2 and g["anomalousRows"]==0,g
+assert (g["evidence"],g["openRows"],g["rawUploadBytes"],g["rawDownloadBytes"])==(sys.argv[3],*map(int,sys.argv[4:])),g
+' "$username" "$sid" "$@"
+  }
   # First prove independent cycles with the same NAS/session ID are not
   # duplicate candidates when their starts differ.
   wire_report "$class_a" Start 0 0 0 0
@@ -212,15 +268,19 @@ assert ("تكرارها" in r["warning"]) == (groups>0)
   wire_report "$class_b" Start 60 0 0 0
   wire_report "$class_b" Interim-Update 90 30 100 200
   verify_class_report 4 1 0 1150 3270 0
+  check_no_candidates
   # Dropping Class creates another cumulative snapshot for the second cycle.
   wire_report "" Interim-Update 120 60 200 400
   verify_class_report 5 2 1 1350 3670 0
+  verify_evidence mixed-or-incomplete-snapshots 2 300 600
   wire_report "" Stop 150 90 300 600
   verify_class_report 5 1 1 1450 3870 0
+  verify_evidence mixed-or-incomplete-snapshots 1 400 800
   wire_report "$class_b" Stop 150 90 300 600
   verify_class_report 5 0 1 1650 4270 0
   wire_report "$class_b" Stop 150 90 300 600
   verify_class_report 5 0 1 1650 4270 0
+  verify_evidence identical-closed-snapshots 0 600 1200
   # Verify actual keys and the exact cumulative snapshots. Equal totals
   # alone are insufficient; independent cycle data must remain intact.
   wire_rows=$(docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -U radius -d radius \
@@ -243,6 +303,8 @@ DELETE FROM radacct WHERE username=:'username' AND acctsessionid=:'sid'
  AND nasipaddress='192.0.2.246'::inet;
 SQL
   verify 0 1000 3000 0 1
+  check_no_candidates
+  echo 'ACCOUNTING_RECONCILIATION_EVIDENCE_PASS read_only=true identical_not_proof=true'
   echo 'ACCOUNTING_CLASS_WIRE_REPORT_PASS stages=6 independent_cycles=2 duplicate_groups=1 raw_totals_preserved=true billing_ready=false quota_enforced=false'
 fi
 
@@ -269,5 +331,13 @@ SQL
 code=$(curl -sS -u "$ADMIN_USER:$ADMIN_PASSWORD" -o /dev/null -w '%{http_code}' "$API/lab-accounts/$username/usage")
 [[ "$code" == 404 ]] || { echo 'Orphaned accounting exposed without a registered lab account' >&2; exit 1; }
 echo 'Orphaned accounting rows excluded from usage API PASS'
+for path in "$reconciliation" "$API/lab-accounts/invalid/reconciliation" "$API/lab-accounts/lab_000000000000/reconciliation"; do
+  code=$(curl -sS -o /dev/null -w '%{http_code}' "$path")
+  [[ "$code" == 401 ]] || { echo 'Reconciliation endpoint missing auth' >&2; exit 1; }
+done
+code=$(curl -sS -u "$ADMIN_USER:$ADMIN_PASSWORD" -o /dev/null -w '%{http_code}' "$reconciliation")
+[[ "$code" == 404 ]] || { echo 'Orphaned reconciliation evidence exposed' >&2; exit 1; }
+code=$(curl -sS -u "$ADMIN_USER:$ADMIN_PASSWORD" -o /dev/null -w '%{http_code}' "$API/lab-accounts/invalid/reconciliation")
+[[ "$code" == 400 ]] || { echo 'Invalid reconciliation username accepted' >&2; exit 1; }
 
 echo 'Phase 3A cumulative accounting from two NASes PASS (report-only)'

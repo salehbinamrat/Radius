@@ -95,6 +95,7 @@ public static class LabUsageEndpoints
                     : "سجل استهلاك تجريبي فقط. الرسائل المفقودة أو المتأخرة قد تغير النتيجة، ولا يجوز استخدامه لخصم رصيد كرت فعلي."
             });
         });
+        api.MapLabReconciliationEndpoints();
         return app;
     }
 }
