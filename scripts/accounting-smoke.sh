@@ -197,6 +197,44 @@ assert [g["sessionId"] for g in r["groups"]]==["reconcile-limit-"+str(i) for i i
 assert all(g["rows"]==2 and g["evidence"]=="identical-closed-snapshots" and g["rawUploadBytes"]==2 and g["rawDownloadBytes"]==4 for g in r["groups"])
 assert r["reconciliationApplied"] is False and r["billingVerified"] is False
 '
+# Exact page boundary and evidence quality: NULL counters are unknown, not
+# identical valid snapshots, and distinct cumulative counters are mixed.
+# Mutate only the previously inserted synthetic rows by their unique keys.
+docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL' >/dev/null
+UPDATE radacct SET acctinputoctets=NULL
+ WHERE username=:'username' AND nasipaddress='192.0.2.247'::inet
+ AND acctuniqueid IN (md5(:'username'||'-reconcile-limit-101-1'),md5(:'username'||'-reconcile-limit-101-2'));
+UPDATE radacct SET acctinputoctets=3
+ WHERE username=:'username' AND nasipaddress='192.0.2.247'::inet
+ AND acctuniqueid=md5(:'username'||'-reconcile-limit-100-1');
+DELETE FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.247'::inet
+ AND acctsessionid='reconcile-limit-1';
+SQL
+verify_reconciliation_boundary() {
+  local expected="$1"
+  curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" "$reconciliation" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+n=int(sys.argv[2])
+assert r["username"]==sys.argv[1] and len(r["groups"])==n,r
+assert r["hasMore"] is False and r["limit"]==100 and r["labOnly"] is True,r
+assert r["reconciliationApplied"] is False and r["billingVerified"] is False and r["quotaEnforced"] is False,r
+assert [g["sessionId"] for g in r["groups"]]==["reconcile-limit-"+str(i) for i in range(101,101-n,-1)]
+missing,mixed,*controls=r["groups"]
+for g in (missing,mixed):
+    assert g["rows"]==2 and g["openRows"]==0 and g["evidence"]=="mixed-or-incomplete-snapshots",g
+assert (missing["anomalousRows"],missing["rawUploadBytes"],missing["rawDownloadBytes"])==(2,0,4),missing
+assert (mixed["anomalousRows"],mixed["rawUploadBytes"],mixed["rawDownloadBytes"])==(0,4,4),mixed
+assert all(g["rows"]==2 and g["openRows"]==0 and g["anomalousRows"]==0 and g["evidence"]=="identical-closed-snapshots" and g["rawUploadBytes"]==2 and g["rawDownloadBytes"]==4 for g in controls)
+' "$username" "$expected"
+}
+verify_reconciliation_boundary 100
+docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL' >/dev/null
+DELETE FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.247'::inet
+ AND acctsessionid='reconcile-limit-2';
+SQL
+verify_reconciliation_boundary 99
+echo 'ACCOUNTING_RECONCILIATION_BOUNDARY_PASS groups=99,100,101 null_not_identical=true mixed_counters=true'
 docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL' >/dev/null
 DELETE FROM radacct WHERE username=:'username' AND nasipaddress='192.0.2.247'::inet
  AND acctsessionid IN (SELECT 'reconcile-limit-'||g FROM generate_series(1,101) g);
