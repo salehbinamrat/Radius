@@ -34,12 +34,30 @@ test('unknown/invalid counters are not coerced to fabricated zeros', () => {
   assert.equal(data.finality, 'غير نهائي');
   assert.match(data.warning, /استرشادية/);
 });
+const closedReport = { totalBytes: 0, downloadBytes: 0, uploadBytes: 0,
+  sessions: 2, openSessions: 0, staleSessions: 0, anomalousSessions: 0,
+  observedNas: 1, duplicateCandidateGroups: 0, reportIsFinal: true,
+  billingVerified: false, quotaEnforced: false };
+
 test('a formally closed report is not described as final billing', () => {
-  const data = buildUsageViewSnapshot('LAB003', { totalBytes: 0,
-    downloadBytes: 0, uploadBytes: 0, sessions: 0, openSessions: 0,
-    staleSessions: 0, anomalousSessions: 0, observedNas: 0, duplicateCandidateGroups: 0, reportIsFinal: true });
+  const data = buildUsageViewSnapshot('LAB003', closedReport);
   assert.equal(data.finality, 'مغلق شكليا');
   assert.equal(data.total, '0 B');
+});
+
+test('closed status requires positive sessions and consistent non-anomalous lab evidence', () => {
+  for (const override of [
+    {sessions: 0}, {sessions: null}, {sessions: -1}, {sessions: 1.5},
+    {sessions: Number.MAX_SAFE_INTEGER + 1}, {openSessions: 1}, {openSessions: null},
+    {staleSessions: 1}, {staleSessions: undefined}, {anomalousSessions: 1},
+    {anomalousSessions: 'invalid'}, {duplicateCandidateGroups: 1},
+    {billingVerified: true}, {billingVerified: undefined},
+    {quotaEnforced: true}, {quotaEnforced: undefined}, {reportIsFinal: false},
+  ]) {
+    const data = buildUsageViewSnapshot('LAB003', {...closedReport, ...override});
+    assert.equal(data.finality, 'غير نهائي', JSON.stringify(override));
+    assert.equal(data.total, '0 B');
+  }
 });
 test('invalid usernames and untrusted responses fail closed', () => {
   assert.throws(() => buildUsageViewSnapshot('', { totalBytes: 1 }));
