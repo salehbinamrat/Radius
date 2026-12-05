@@ -31,6 +31,7 @@ export function buildUsageViewSnapshot(username, result) {
     staleSessions: displayCount(result.staleSessions),
     anomalousSessions: displayCount(result.anomalousSessions),
     duplicateCandidateGroups: displayCount(result.duplicateCandidateGroups),
+    overlapCandidateIdentities: displayCount(result.overlapCandidateIdentities),
     observedNas: displayCount(result.observedNas),
     // Mirror LabUsageReport.IsClosedAndUnanomalous; contradictory or missing
     // evidence is never a closed report, even if reportIsFinal is true.
@@ -40,6 +41,7 @@ export function buildUsageViewSnapshot(username, result) {
       && displayCount(result.staleSessions) === '0'
       && displayCount(result.anomalousSessions) === '0'
       && displayCount(result.duplicateCandidateGroups) === '0'
+      && displayCount(result.overlapCandidateIdentities) === '0'
       && result.billingVerified === false && result.quotaEnforced === false
       ? 'مغلق شكليا' : 'غير نهائي',
     warning: typeof result.warning === 'string' && result.warning.trim()

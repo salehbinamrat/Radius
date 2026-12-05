@@ -44,7 +44,7 @@ class AccountingPerformanceChecks(unittest.TestCase):
                        'trial_usage_query_shape(cur,guarded,clean_results,"clean")',
                        'trial_usage_query_shape(cur,guarded,duplicate_results,"duplicates")',
                        "usage-shape-empty", "usage-shape-invalid-identity",
-                       "result[0]==(0,0,0,0,0,0,0,None,0)",
+                       "result[0]==(0,0,0,0,0,0,0,None,0,0)",
                        "result[0][:7]==(6,14,6,4,0,2,1)",
                        "actual_api_query=true"):
             self.assertIn(marker,source)
