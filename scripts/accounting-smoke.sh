@@ -301,6 +301,8 @@ expected={"username":user,"sessions":sessions,"openSessions":active,
 for key,value in expected.items():
     assert r[key]==value, (key,r[key],value)
 assert ("تكرارها" in r["warning"]) == (groups>0)
+if overlap>0 and groups==0:
+    assert "متداخلة" in r["warning"], r
 ' "$username" "$@"
   }
   verify_evidence() {

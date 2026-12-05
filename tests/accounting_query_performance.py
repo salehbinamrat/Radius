@@ -352,6 +352,55 @@ def compare_usage_guard(cur):
     trial_usage_query_shape(cur,guarded,edge_results,"edge-cases")
 
 
+def verify_closed_overlap_projection(cur):
+    # Independent positive and negative interval controls on real PostgreSQL.
+    # The registered empty fixture is created by compare_usage_guard.
+    params={"user":"lab_eeeeeeeeeeee"}
+    query=actual_usage_query()
+    cur.execute("SAVEPOINT closed_overlap_controls")
+    try:
+        cur.execute("""
+            INSERT INTO public.radacct(acctsessionid,acctuniqueid,username,nasipaddress,
+                acctstarttime,acctupdatetime,acctstoptime,acctsessiontime,
+                acctinputoctets,acctoutputoctets)
+            SELECT sid,md5('closed-overlap-control-'||n),%(user)s,nas::inet,
+                '2020-01-01 00:00:00+00'::timestamptz+started*interval '1 second',
+                '2020-01-01 00:00:00+00'::timestamptz+stopped*interval '1 second',
+                '2020-01-01 00:00:00+00'::timestamptz+stopped*interval '1 second',
+                stopped-started,1,2
+            FROM (VALUES
+                (1,'nested','192.0.2.251',0,100),
+                (2,'nested','192.0.2.251',10,20),
+                (3,'nested','192.0.2.251',30,40),
+                (4,'touching','192.0.2.251',0,10),
+                (5,'touching','192.0.2.251',10,20),
+                (6,'different-nas','192.0.2.251',0,100),
+                (7,'different-nas','192.0.2.252',1,100),
+                (8,'touching','192.0.2.251',5,5)
+            ) f(n,sid,nas,started,stopped)
+        """,params)
+        assert cur.rowcount==8
+        result=sample(cur,query,params,"closed-overlap-controls","actual-api")
+        assert len(result)==1
+        assert result[0][:7]==(8,16,8,0,0,0,2)
+        assert result[0][8:]==(0,1),"Expected one overlapping identity only"
+        cur.execute("""
+            DELETE FROM public.radacct
+            WHERE username=%(user)s AND acctsessionid='nested'
+        """,params)
+        assert cur.rowcount==3
+        cur.execute(query,params)
+        result=cur.fetchall()
+        assert len(result)==1 and result[0][:7]==(5,10,5,0,0,0,2)
+        assert result[0][8:]==(0,0),"Nonoverlap controls must remain clear"
+    finally:
+        cur.execute("ROLLBACK TO SAVEPOINT closed_overlap_controls")
+        cur.execute("RELEASE SAVEPOINT closed_overlap_controls")
+    cur.execute(query,params)
+    assert cur.fetchall()==[(0,0,0,0,0,0,0,None,0,0)]
+    print("PERF CLOSED OVERLAP CONTROLS PASS nested=true touching=false different_nas=false zero_duration=false raw_totals_preserved=true",flush=True)
+
+
 def indexes(plan):
     result=[]
     if "Index Name" in plan: result.append(plan["Index Name"])
@@ -652,6 +701,7 @@ def main():
                 print(f"PERF INDEX {name} bytes={size}",flush=True)
             compare_reconciliation(cur)
             compare_usage_guard(cur)
+            verify_closed_overlap_projection(cur)
         # Everything, including candidate indexes and data, is rolled back.
         conn.rollback()
         print("PERF exact query results and lab isolation preserved; no production index applied")

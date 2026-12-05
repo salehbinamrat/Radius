@@ -73,7 +73,7 @@ public static class LabUsageEndpoints
                                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
                                ) AS prior_end
                         FROM closed_intervals
-                    ), overlaps AS (
+                    ), overlap_summary AS (
                         SELECT COUNT(*)::bigint AS overlap_candidate_identities
                         FROM (
                             SELECT nasipaddress,acctsessionid
@@ -82,8 +82,8 @@ public static class LabUsageEndpoints
                             GROUP BY nasipaddress,acctsessionid
                         ) candidates
                     )
-                    SELECT totals.*,duplicates.duplicate_candidate_groups,overlaps.overlap_candidate_identities
-                    FROM totals CROSS JOIN duplicates CROSS JOIN overlaps
+                    SELECT totals.*,duplicates.duplicate_candidate_groups,overlap_summary.overlap_candidate_identities
+                    FROM totals CROSS JOIN duplicates CROSS JOIN overlap_summary
                 ) s
                 WHERE l.username=@name
                 """;

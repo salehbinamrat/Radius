@@ -103,5 +103,22 @@ class AccountingPerformanceChecks(unittest.TestCase):
         self.assertLess(source.index("            compare_reconciliation(cur)"),
                         source.index("            compare_usage_guard(cur)"))
 
+    def test_closed_overlap_sql_alias_and_real_controls(self):
+        api=(ROOT/"src/RadiusManager.Api/LabUsageEndpoints.cs").read_text()
+        for marker in ("overlap_summary AS (",
+                       "CROSS JOIN overlap_summary",
+                       "overlap_summary.overlap_candidate_identities",
+                       "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING",
+                       "WHERE prior_end > acctstarttime"):
+            self.assertIn(marker,api)
+        self.assertNotRegex(api,r"\boverlaps\b")
+        source=(ROOT/"tests/accounting_query_performance.py").read_text()
+        for marker in ("verify_closed_overlap_projection(cur)",
+                       "SAVEPOINT closed_overlap_controls",
+                       "result[0][8:]==(0,1)",
+                       "result[0][8:]==(0,0)",
+                       "PERF CLOSED OVERLAP CONTROLS PASS"):
+            self.assertIn(marker,source)
+
 if __name__=="__main__":
     unittest.main()
