@@ -18,16 +18,19 @@ esac
 set -a; source .env; set +a
 : "${ADMIN_USER:?}" "${ADMIN_PASSWORD:?}"
 API=http://127.0.0.1:8080/api
-plan_id='' username=''
+plan_id='' username='' other_username=''
 cleanup() {
-  if [[ -n "$username" ]]; then
-    docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$username" <<'SQL' >/dev/null || true
+  local fixture
+  for fixture in "$username" "$other_username"; do
+    if [[ "$fixture" =~ ^lab_[a-f0-9]{12}$ ]]; then
+      docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v username="$fixture" <<'SQL' >/dev/null || true
 DELETE FROM radacct WHERE username=:'username';
 DELETE FROM radcheck WHERE username=:'username';
 DELETE FROM radusergroup WHERE username=:'username';
 DELETE FROM app_lab_accounts WHERE username=:'username';
 SQL
-  fi
+    fi
+  done
   if [[ -n "$plan_id" ]]; then
     docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius -v plan_id="$plan_id" <<'SQL' >/dev/null || true
 DELETE FROM radgroupreply WHERE groupname='plan-'||replace(:'plan_id','-','');
@@ -242,6 +245,20 @@ SQL
 check_no_candidates
 verify 0 1000 3000 0 1
 echo 'ACCOUNTING_RECONCILIATION_PAGE_PASS groups=101 returned=100 has_more=true'
+
+# Two registered synthetic users with an identical candidate grouping key.
+# The second account must never affect the first account's report.
+other_json=$(curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" -H 'Content-Type: application/json' \
+  -d "{\"planId\":\"$plan_id\"}" "$API/lab-accounts")
+candidate_username=$(printf '%s' "$other_json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["username"])')
+[[ "$candidate_username" =~ ^lab_[a-f0-9]{12}$ && "$candidate_username" != "$username" ]] || {
+  echo 'Invalid independent fixture username' >&2; exit 1;
+}
+other_username="$candidate_username"
+python3 scripts/reconciliation-isolation-fixture.py "$username" "$other_username"
+# The helper deletes only its synthetic shared-key accounting rows.
+check_no_candidates
+verify 0 1000 3000 0 1
 
 if (( wire_class )); then
   source scripts/lab-radius-pap.sh
