@@ -252,3 +252,49 @@ class SecurityEvidenceChecks(unittest.TestCase):
             evidence.verify(self.root, self.baseline)
         (self.root / "radius-source-build-packages.txt").write_bytes(new)
         self.assertEqual(evidence.verify(self.root, self.baseline)["package_coverage"]["alpine_runtime"], 3)
+
+    def test_reviewed_xz_transition_rejects_unknown_or_unrelated_changes(self):
+        raw = b"other-1.0-r0\nxz-libs-5.8.4-r0\n"
+        updated = raw.replace(b"5.8.4-r0", b"5.8.5-r0")
+        actual = json.loads(evidence.BASELINE.read_text())["inventories"]
+        for kind in ("build", "runtime"):
+            with self.subTest(kind=kind):
+                transitions = [t for t in actual[kind]["additional_reviewed_transitions"]
+                               if t["packages"] == ["xz-libs"]]
+                self.assertEqual(len(transitions), 1)
+                self.assertEqual((transitions[0]["from_version"], transitions[0]["to_version"]),
+                                 ("5.8.4-r0", "5.8.5-r0"))
+                expected = {"count": 2, "sha256": hashlib.sha256(raw).hexdigest(),
+                            "additional_reviewed_transitions": transitions}
+                for valid in (raw, updated):
+                    self.assertEqual(evidence.inventory(valid, expected, kind), set(valid.decode().splitlines()))
+                for invalid in (updated.replace(b"5.8.5-r0", b"5.8.6-r0"),
+                                updated.replace(b"5.8.5-r0", b"5.8.5-r1"),
+                                updated.replace(b"other-1.0", b"other-2.0"),
+                                updated + b"extra-1.0-r0\n"):
+                    with self.assertRaises(ValueError):
+                        evidence.inventory(invalid, expected, kind)
+
+    def test_reject_build_runtime_xz_mismatch(self):
+        old = b"apk-tools-1.0-r0\nxz-libs-5.8.4-r0\n"
+        new = old.replace(b"5.8.4-r0", b"5.8.5-r0")
+        transition = {"from_version": "5.8.4-r0", "to_version": "5.8.5-r0",
+                      "packages": ["xz-libs"]}
+        for kind, raw in (("build", old), ("runtime", new)):
+            self.baseline["inventories"][kind] = {
+                "count": 2, "sha256": hashlib.sha256(old).hexdigest(),
+                "additional_reviewed_transitions": [transition]}
+            (self.root / ("radius-source-" + kind + "-packages.txt")).write_bytes(raw)
+        (self.root / "radius-live-packages.txt").write_bytes(new)
+        self.mutate_report("radius", lambda r: r["Results"][0]["Packages"].append(
+            {"Name": "xz-libs", "Version": "5.8.5-r0"}))
+        with self.assertRaisesRegex(ValueError, "Build/runtime xz-libs version mismatch"):
+            evidence.verify(self.root, self.baseline)
+        (self.root / "radius-source-build-packages.txt").write_bytes(new)
+        self.assertEqual(evidence.verify(self.root, self.baseline)["package_coverage"]["alpine_runtime"], 2)
+
+    def test_radius_xz_security_floor_in_both_stages(self):
+        build, runtime = (ROOT / "radius/Dockerfile").read_text().rsplit("\nFROM ", 1)
+        for stage in (build, runtime):
+            self.assertEqual(stage.count("'xz-libs>=5.8.5-r0'"), 2)
+            self.assertIn('apk info --exists "$pkg"', stage)

@@ -88,6 +88,21 @@
           "evidence_artifacts": [
             15626802864
           ]
+        },
+        {
+          "from_version": "5.8.4-r0",
+          "to_version": "5.8.5-r0",
+          "packages": [
+            "xz-libs"
+          ],
+          "evidence_runs": [
+            47494484757,
+            47500599799
+          ],
+          "evidence_artifacts": [
+            15922682957,
+            15924659369
+          ]
         }
       ]
     },
@@ -147,6 +162,21 @@
           ],
           "evidence_artifacts": [
             15626802864
+          ]
+        },
+        {
+          "from_version": "5.8.4-r0",
+          "to_version": "5.8.5-r0",
+          "packages": [
+            "xz-libs"
+          ],
+          "evidence_runs": [
+            47494484757,
+            47500599799
+          ],
+          "evidence_artifacts": [
+            15922682957,
+            15924659369
           ]
         }
       ]

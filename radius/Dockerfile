@@ -7,8 +7,8 @@ RUN set -eu; apk update; apk add git gcc make libc-dev talloc-dev linux-headers 
     pcre-dev libidn-dev krb5-dev samba-dev curl-dev json-c-dev openldap-dev unbound-dev \
     ruby-dev perl-dev python3-dev hiredis-dev libmemcached-dev gdbm-dev \
     postgresql-dev mariadb-dev unixodbc-dev sqlite-dev \
-    'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' 'openssl>=3.5.10-r0' 'openssl-dev>=3.5.10-r0'; \
-    for pkg in 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' 'openssl>=3.5.10-r0' 'openssl-dev>=3.5.10-r0'; do \
+    'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' 'xz-libs>=5.8.5-r0' 'openssl>=3.5.10-r0' 'openssl-dev>=3.5.10-r0'; \
+    for pkg in 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' 'xz-libs>=5.8.5-r0' 'openssl>=3.5.10-r0' 'openssl-dev>=3.5.10-r0'; do \
         apk info --exists "$pkg"; \
     done
 WORKDIR /usr/local/src/repositories/freeradius-server
@@ -40,8 +40,8 @@ COPY --from=build /opt /opt
 # Updating build libraries alone cannot remediate the separate runtime base.
 RUN set -eu; apk update; apk add talloc libressl pcre libwbclient tzdata libcurl json-c libldap hiredis sqlite-dev \
     libpq bash python3 py3-psycopg2 postgresql16-client ca-certificates \
-    'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'; \
-    for pkg in 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'; do \
+    'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' 'xz-libs>=5.8.5-r0'; \
+    for pkg in 'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' 'xz-libs>=5.8.5-r0'; do \
         apk info --exists "$pkg"; \
     done
 ENV PATH=/opt/sbin:/opt/bin:$PATH
