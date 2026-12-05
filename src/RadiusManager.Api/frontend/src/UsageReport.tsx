@@ -18,6 +18,7 @@ type UsageSnapshot = {
   staleSessions: string;
   anomalousSessions: string;
   duplicateCandidateGroups: string;
+  overlapCandidateIdentities: string;
   observedNas: string;
   finality: string;
   warning: string;
@@ -38,7 +39,7 @@ function Metric({ title, value }: { title: string; value: string }) {
 function ReconciliationEvidence({ data }: { data?: Reconciliation }) {
   return <section aria-label="أدلة المصالحة المحاسبية" className="surface-card">
     <h3>أدلة المصالحة المحاسبية</h3>
-    <p className="section-note">قراءة مستقلة عن إجمالي الاستهلاك، وقد تتغير البيانات بين الطلبين. لا دمج أو خصم للرصيد حتى عند تطابق اللقطات.</p>
+    <p className="section-note">قراءة مستقلة عن إجمالي الاستهلاك، وقد تتغير البيانات بين الطلبين. تعرض هذه القائمة مجموعات تطابق البداية فقط؛ مؤشر التداخل مستقل. لا دمج أو خصم للرصيد حتى عند تطابق اللقطات.</p>
     {data?.kind !== 'ready' ? <p role="status" className="warning-note">تعذر التحقق من أدلة المصالحة. أعد الاستعلام؛ لا تعتبر عدم ظهور التفاصيل دليلا على عدم التكرار.</p> :
       <>
         {data.hasMore && <p role="status" className="warning-note">توجد مجموعات إضافية؛ المعروض أول 100 مجموعة فقط.</p>}
@@ -122,6 +123,7 @@ export function UsageReport() {
       <Metric title="القديمة" value={report.staleSessions} />
       <Metric title="سجلات غير سليمة" value={report.anomalousSessions} />
       <Metric title="مجموعات محتملة التكرار" value={report.duplicateCandidateGroups} />
+      <Metric title="هويات جلسات مغلقة متداخلة" value={report.overlapCandidateIdentities} />
       <Metric title="عناوين NAS المرصودة" value={report.observedNas} />
       <Metric title="حالة السجل" value={report.finality} />
     </div>

@@ -207,11 +207,12 @@ def trial_usage_guard_index(cur, guarded, cases, snapshot):
 
 def previous_usage_query():
     # Frozen A02.03F reference from main 6572a802; independent of the API.
+    # Zero placeholder is valid only in these known non-overlap fixtures.
     return """
         SELECT s.upload_bytes, s.download_bytes, s.session_count,
                s.open_sessions, s.stale_sessions, s.anomalous_sessions,
                s.observed_nas_count, s.latest_accounting_at,
-               d.duplicate_candidate_groups
+               d.duplicate_candidate_groups, 0::bigint AS overlap_candidate_identities
         FROM public.app_lab_accounts l
         LEFT JOIN LATERAL public.app_lab_usage_snapshot(l.username) s ON true
         CROSS JOIN LATERAL (
@@ -344,9 +345,9 @@ def compare_usage_guard(cur):
         result=cur.fetchall()
         assert len(result)==1,label
         if label=="usage-shape-empty":
-            assert result[0]==(0,0,0,0,0,0,0,None,0),label
+            assert result[0]==(0,0,0,0,0,0,0,None,0,0),label
         else:
-            assert result[0][:7]==(6,14,6,4,0,2,1) and result[0][8]==1,label
+            assert result[0][:7]==(6,14,6,4,0,2,1) and result[0][8:]==(1,0),label
         edge_results.append((label,user,result))
     trial_usage_query_shape(cur,guarded,edge_results,"edge-cases")
 

@@ -52,7 +52,7 @@ curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" "$API/lab-accounts/$username/usage" |
 import json,sys
 r=json.load(sys.stdin)
 assert r["username"] == sys.argv[1], r
-for key in ("uploadBytes","downloadBytes","totalBytes","sessions","openSessions","staleSessions","anomalousSessions","observedNas","duplicateCandidateGroups"):
+for key in ("uploadBytes","downloadBytes","totalBytes","sessions","openSessions","staleSessions","anomalousSessions","observedNas","duplicateCandidateGroups","overlapCandidateIdentities"):
     assert r[key] == 0, (key,r)
 assert r["latestAccountingAt"] is None, r
 assert r["reportIsFinal"] is False and r["billingVerified"] is False and r["quotaEnforced"] is False, r
@@ -98,7 +98,7 @@ assert int(r["totalBytes"]) == up+down, r
 assert r["sessions"]==2 and r["observedNas"]==2, r
 assert r["openSessions"]==active and r["staleSessions"]==0, r
 assert r["anomalousSessions"]==anomalies, r
-assert r["duplicateCandidateGroups"]==0, r
+assert r["duplicateCandidateGroups"]==0 and r["overlapCandidateIdentities"]==0, r
 assert r["reportIsFinal"] == bool(final), r
 assert r["billingVerified"] is False and r["quotaEnforced"] is False, r
 ' "$expected_up" "$expected_down" "$expected_open" "$expected_anomalies" "$expected_final"
@@ -166,6 +166,7 @@ import json,sys
 r=json.load(sys.stdin)
 assert r["sessions"]==5 and r["openSessions"]==0 and r["anomalousSessions"]==0, r
 assert r["observedNas"]==2 and r["duplicateCandidateGroups"]==1, r
+assert r["overlapCandidateIdentities"]==1, r
 assert r["uploadBytes"]==2004 and r["downloadBytes"]==6006 and r["totalBytes"]==8010, r
 assert r["reportIsFinal"] is False and r["billingVerified"] is False and r["quotaEnforced"] is False, r
 assert "تكرارها" in r["warning"], r
@@ -291,9 +292,10 @@ if (( wire_class )); then
 import json,sys
 r=json.load(sys.stdin)
 user=sys.argv[1]
-sessions,active,groups,up,down,final=map(int,sys.argv[2:])
+sessions,active,groups,up,down,final=map(int,sys.argv[2:8])
+overlap=int(sys.argv[8]) if len(sys.argv)>8 else 0
 expected={"username":user,"sessions":sessions,"openSessions":active,
-          "duplicateCandidateGroups":groups,"uploadBytes":up,"downloadBytes":down,
+          "duplicateCandidateGroups":groups,"overlapCandidateIdentities":overlap,"uploadBytes":up,"downloadBytes":down,
           "totalBytes":up+down,"observedNas":3,"staleSessions":0,"anomalousSessions":0,
           "reportIsFinal":bool(final),"billingVerified":False,"quotaEnforced":False}
 for key,value in expected.items():
@@ -362,10 +364,8 @@ SQL
   echo 'ACCOUNTING_RECONCILIATION_EVIDENCE_PASS read_only=true identical_not_proof=true'
   echo 'ACCOUNTING_CLASS_WIRE_REPORT_PASS stages=6 independent_cycles=2 duplicate_groups=1 raw_totals_preserved=true billing_ready=false quota_enforced=false'
 
-  # Characterize the blind spot of exact-start candidate grouping. The
-  # absent-Class Stop has an inferred start one second later (duration 89
-  # instead of 90); its independent fallback key may hide a duplicate
-  # from the existing report guard. Never treat the result as billing.
+  # Preserve the characterized exact-start blind spot, but block formal
+  # closure with a separate closed-interval overlap indicator.
   sid="report_$(openssl rand -hex 8)"
   drift_class=$(new_token)
   [[ "$sid" =~ ^report_[a-f0-9]{16}$ && "$drift_class" =~ ^0x61693a[a-f0-9]{32}$ ]]
@@ -376,9 +376,9 @@ SQL
   verify_class_report 4 1 0 1400 3800 0
   check_no_candidates
   wire_report "$drift_class" Stop 90 90 300 600
-  verify_class_report 4 0 0 1600 4200 1
+  verify_class_report 4 0 0 1600 4200 0 1
   wire_report "" Stop 90 89 300 600
-  verify_class_report 4 0 0 1600 4200 1
+  verify_class_report 4 0 0 1600 4200 0 1
   check_no_candidates
   drift_rows=$(docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -U radius -d radius \
       -v username="$username" -v sid="$sid" -v base="$base" <<'SQL'
@@ -401,7 +401,7 @@ DELETE FROM radacct WHERE username=:'username' AND acctsessionid=:'sid'
 SQL
   verify 0 1000 3000 0 1
   check_no_candidates
-  echo 'ACCOUNTING_CLASS_START_DRIFT_CHARACTERIZED delta_seconds=1 rows=2 exact_candidates=0 raw_totals_preserved=true billing_ready=false quota_enforced=false'
+  echo 'ACCOUNTING_CLASS_START_DRIFT_GUARDED delta_seconds=1 rows=2 exact_candidates=0 overlap_identities=1 raw_totals_preserved=true billing_ready=false quota_enforced=false'
 fi
 
 code=$(curl -sS -o /dev/null -w '%{http_code}' "$API/lab-accounts/$username/usage")
