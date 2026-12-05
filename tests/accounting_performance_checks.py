@@ -87,5 +87,21 @@ class AccountingPerformanceChecks(unittest.TestCase):
                        "primary_sql_only_paired_reference_untimed"):
             self.assertIn(marker,source)
 
+    def test_reconciliation_benchmark_uses_live_query_and_rollback(self):
+        source=(ROOT/"tests/accounting_query_performance.py").read_text()
+        shell=(ROOT/"scripts/accounting-query-performance.sh").read_text()
+        self.assertIn("LabReconciliationEndpoints.cs:/opt/radius/LabReconciliationEndpoints.cs:ro",shell)
+        for marker in ("actual_reconciliation_query()", "compare_reconciliation(cur)",
+                       "reconciliation-heavy", "reconciliation-typical",
+                       "reconciliation-foreign", "reconciliation-missing",
+                       "generate_series(1,120)", "assert len(result)==101",
+                       "row[3:]==(2,0,0,2*g,4*g,True)",
+                       "ROLLBACK TO SAVEPOINT reconciliation_index_trial",
+                       "ROLLBACK TO SAVEPOINT reconciliation_fixture",
+                       "PERF RECONCILIATION PASS"):
+            self.assertIn(marker,source)
+        self.assertLess(source.index("            compare_reconciliation(cur)"),
+                        source.index("            compare_usage_guard(cur)"))
+
 if __name__=="__main__":
     unittest.main()

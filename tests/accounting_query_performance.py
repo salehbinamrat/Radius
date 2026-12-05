@@ -68,6 +68,105 @@ def actual_usage_query():
     return matches[0].replace("@name","%(user)s")
 
 
+def actual_reconciliation_query():
+    source=Path("/opt/radius/LabReconciliationEndpoints.cs").read_text()
+    matches=re.findall(r'const string sql\s*=\s*"""(.*?)"""\s*;',source,re.S)
+    if len(matches)!=1 or matches[0].count("@name")!=1:
+        raise RuntimeError("Reconciliation query source missing or ambiguous")
+    return matches[0].replace("@name","%(user)s")
+
+
+def compare_reconciliation(cur):
+    # Use the existing 100k disposable fixture, before the usage guard adds
+    # its own rows. No candidate index or added data survives this savepoint.
+    query=actual_reconciliation_query()
+    heavy="lab_000000000000"
+    cases=(("reconciliation-heavy",heavy),
+           ("reconciliation-typical","lab_000000000001"),
+           ("reconciliation-foreign","lab_0000000004e1"),
+           ("reconciliation-missing","lab_ffffffffffff"))
+    empty=[(None,)*9]
+    expected={label: ([] if label.endswith(("foreign","missing")) else empty)
+              for label,_ in cases}
+    for label,user in cases:
+        assert sample(cur,query,{"user":user},label,"clean")==expected[label],label
+
+    cur.execute("SAVEPOINT reconciliation_fixture")
+    try:
+        # 120 known groups, each with two identical closed snapshots.
+        # SQL returns 101 groups (100 visible + sentinel); use an independent
+        # fixture expectation rather than the query under test as the oracle.
+        cur.execute("""
+            INSERT INTO public.radacct(acctsessionid,acctuniqueid,username,nasipaddress,
+                acctstarttime,acctupdatetime,acctstoptime,acctsessiontime,
+                acctinputoctets,acctoutputoctets)
+            SELECT 'reconcile-perf-'||g,md5('reconcile-perf-'||g||'-'||n),
+                %(user)s,'192.0.2.249'::inet,
+                '2020-01-01 00:00:00+00'::timestamptz+g*interval '1 second',
+                '2020-01-01 00:01:00+00'::timestamptz+g*interval '1 second',
+                '2020-01-01 00:01:00+00'::timestamptz+g*interval '1 second',
+                60,g,g*2
+            FROM generate_series(1,120) g CROSS JOIN generate_series(1,2) n
+        """,{"user":heavy})
+        assert cur.rowcount==240
+        cur.execute("ANALYZE public.radacct")
+        cur.execute("SELECT count(*) FROM public.radacct")
+        assert cur.fetchone()==(100240,)
+        cur.execute(actual_usage_query(),{"user":heavy})
+        assert cur.fetchone()[8]==120,"Full candidate count differs"
+        results={}
+        for label,user in cases:
+            result=sample(cur,query,{"user":user},label,"duplicates-current")
+            if user==heavy:
+                assert len(result)==101,"Sentinel limit differs"
+                for row,g in zip(result,range(120,19,-1)):
+                    assert row[0] in ("192.0.2.249/32","192.0.2.249")
+                    assert row[1]=="reconcile-perf-"+str(g)
+                    assert row[3:]==(2,0,0,2*g,4*g,True),"Candidate projection differs"
+                assert all(result[i][2]>result[i+1][2] for i in range(100))
+            else:
+                assert result==expected[label],"Account scope differs"
+            results[label]=result
+
+        cur.execute("SAVEPOINT reconciliation_index_trial")
+        try:
+            started=time.perf_counter()
+            cur.execute("""
+                CREATE INDEX idx_perf_reconciliation_candidate ON public.radacct
+                    (username,nasipaddress,acctsessionid,acctstarttime)
+                WHERE nasipaddress IS NOT NULL
+                  AND acctsessionid IS NOT NULL AND acctsessionid <> ''
+                  AND acctstarttime IS NOT NULL
+            """)
+            build_ms=(time.perf_counter()-started)*1000
+            cur.execute("ANALYZE public.radacct")
+            cur.execute("SELECT pg_relation_size('public.idx_perf_reconciliation_candidate')")
+            size=cur.fetchone()[0]
+            assert size>0
+            print("PERF RECONCILIATION INDEX "+json.dumps({
+                "bytes":size,"build_ms":round(build_ms,4)
+            },sort_keys=True),flush=True)
+            for label,user in cases:
+                assert sample(cur,query,{"user":user},label,"duplicates-index")==results[label],label
+        finally:
+            cur.execute("ROLLBACK TO SAVEPOINT reconciliation_index_trial")
+            cur.execute("RELEASE SAVEPOINT reconciliation_index_trial")
+        cur.execute("SELECT to_regclass('public.idx_perf_reconciliation_candidate') IS NULL")
+        assert cur.fetchone()==(True,)
+        for label,user in cases:
+            assert sample(cur,query,{"user":user},label,"duplicates-after-rollback")==results[label],label
+    finally:
+        cur.execute("ROLLBACK TO SAVEPOINT reconciliation_fixture")
+        cur.execute("RELEASE SAVEPOINT reconciliation_fixture")
+    cur.execute("SELECT count(*) FROM public.radacct")
+    assert cur.fetchone()==(100000,),"Reconciliation fixture escaped rollback"
+    for label,user in cases:
+        cur.execute(query,{"user":user})
+        assert cur.fetchall()==expected[label],label
+    print("PERF RECONCILIATION PASS base_rows=100000 candidate_groups=120 "
+          "sql_rows=101 exact_projection=true scope_controls=true index_rolled_back=true",flush=True)
+
+
 def trial_usage_guard_index(cur, guarded, cases, snapshot):
     # Candidate only: same real API query, same data, no planner forcing.
     # Roll back the partial index before any subsequent fixture or workload.
@@ -550,6 +649,7 @@ def main():
                 WHERE relname IN ('idx_perf_session_recent','idx_perf_session_user_recent') ORDER BY relname""")
             for name,size in cur.fetchall():
                 print(f"PERF INDEX {name} bytes={size}",flush=True)
+            compare_reconciliation(cur)
             compare_usage_guard(cur)
         # Everything, including candidate indexes and data, is rolled back.
         conn.rollback()
