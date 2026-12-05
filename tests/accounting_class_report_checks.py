@@ -38,3 +38,21 @@ class AccountingClassReportChecks(unittest.TestCase):
                        '"quotaEnforced":False', '"reportIsFinal":bool(final)',
                        'count(DISTINCT acctuniqueid)', 'verify 0 1000 3000 0 1'):
             self.assertIn(marker, section)
+
+    def test_start_drift_characterizes_exact_grouping_blind_spot(self):
+        source = SCRIPT.read_text().split("# Characterize the blind spot", 1)[1]
+        for marker in ('wire_report "$drift_class" Start 0 0 0 0',
+                       'wire_report "$drift_class" Interim-Update 30 30 100 200',
+                       'wire_report "" Stop 90 89 300 600',
+                       'verify_class_report 4 1 0 1400 3800 0',
+                       'wire_report "$drift_class" Stop 90 90 300 600',
+                       'verify_class_report 4 0 0 1600 4200 1',
+                       "extract(epoch from acctstarttime)::bigint=:'base'::bigint+1",
+                       "'2|2|1|1'", "DELETE FROM radacct WHERE username=:",
+                       "verify 0 1000 3000 0 1",
+                       "ACCOUNTING_CLASS_START_DRIFT_CHARACTERIZED"):
+            self.assertIn(marker, source)
+        self.assertEqual(source.count('verify_class_report 4 0 0 1600 4200 1'), 2)
+        self.assertGreaterEqual(source.count("check_no_candidates"), 3)
+        self.assertLess(source.index("DELETE FROM radacct WHERE username=:"),
+                        source.index("ACCOUNTING_CLASS_START_DRIFT_CHARACTERIZED"))

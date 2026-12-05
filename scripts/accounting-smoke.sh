@@ -361,6 +361,47 @@ SQL
   check_no_candidates
   echo 'ACCOUNTING_RECONCILIATION_EVIDENCE_PASS read_only=true identical_not_proof=true'
   echo 'ACCOUNTING_CLASS_WIRE_REPORT_PASS stages=6 independent_cycles=2 duplicate_groups=1 raw_totals_preserved=true billing_ready=false quota_enforced=false'
+
+  # Characterize the blind spot of exact-start candidate grouping. The
+  # absent-Class Stop has an inferred start one second later (duration 89
+  # instead of 90); its independent fallback key may hide a duplicate
+  # from the existing report guard. Never treat the result as billing.
+  sid="report_$(openssl rand -hex 8)"
+  drift_class=$(new_token)
+  [[ "$sid" =~ ^report_[a-f0-9]{16}$ && "$drift_class" =~ ^0x61693a[a-f0-9]{32}$ ]]
+  wire_report "$drift_class" Start 0 0 0 0
+  wire_report "$drift_class" Interim-Update 30 30 100 200
+  verify_class_report 3 1 0 1100 3200 0
+  wire_report "" Stop 90 89 300 600
+  verify_class_report 4 1 0 1400 3800 0
+  check_no_candidates
+  wire_report "$drift_class" Stop 90 90 300 600
+  verify_class_report 4 0 0 1600 4200 1
+  wire_report "" Stop 90 89 300 600
+  verify_class_report 4 0 0 1600 4200 1
+  check_no_candidates
+  drift_rows=$(docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -U radius -d radius \
+      -v username="$username" -v sid="$sid" -v base="$base" <<'SQL'
+SELECT count(*)::text||'|'||count(DISTINCT acctuniqueid)::text||'|'||
+ count(*) FILTER (WHERE extract(epoch from acctstarttime)::bigint=:'base'::bigint
+   AND extract(epoch from acctstoptime)::bigint=:'base'::bigint+90
+   AND acctsessiontime=90 AND acctinputoctets=300 AND acctoutputoctets=600)::text||'|'||
+ count(*) FILTER (WHERE extract(epoch from acctstarttime)::bigint=:'base'::bigint+1
+   AND extract(epoch from acctstoptime)::bigint=:'base'::bigint+90
+   AND acctsessiontime=89 AND acctinputoctets=300 AND acctoutputoctets=600)::text
+FROM radacct WHERE username=:'username' AND acctsessionid=:'sid'
+ AND nasipaddress='192.0.2.246'::inet;
+SQL
+)
+  [[ "$drift_rows" == '2|2|1|1' ]] || { echo 'Class start drift snapshots differ' >&2; exit 1; }
+  docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U radius -d radius \
+      -v username="$username" -v sid="$sid" <<'SQL' >/dev/null
+DELETE FROM radacct WHERE username=:'username' AND acctsessionid=:'sid'
+ AND nasipaddress='192.0.2.246'::inet;
+SQL
+  verify 0 1000 3000 0 1
+  check_no_candidates
+  echo 'ACCOUNTING_CLASS_START_DRIFT_CHARACTERIZED delta_seconds=1 rows=2 exact_candidates=0 raw_totals_preserved=true billing_ready=false quota_enforced=false'
 fi
 
 code=$(curl -sS -o /dev/null -w '%{http_code}' "$API/lab-accounts/$username/usage")
