@@ -26,5 +26,14 @@ class ReconciliationEvidenceChecks(unittest.TestCase):
                        "verify_evidence identical-closed-snapshots 0 600 1200",
                        "ACCOUNTING_RECONCILIATION_EVIDENCE_PASS",
                        "verify_reconciliation_boundary 100", "verify_reconciliation_boundary 99",
-                       "ACCOUNTING_RECONCILIATION_BOUNDARY_PASS"):
+                       "ACCOUNTING_RECONCILIATION_BOUNDARY_PASS",
+                       "reconciliation-isolation-fixture.py", "other_username"):
             self.assertIn(marker, script.read_text())
+
+    def test_transaction_fixture_is_wired(self):
+        helper = (ROOT / "scripts/reconciliation-isolation-fixture.py").read_text()
+        compile(helper, "reconciliation-isolation-fixture.py", "exec")
+        for marker in ("BEGIN;", "ROLLBACK;", "COMMIT;", "FIXTURE_READY",
+                       "ACCOUNTING_RECONCILIATION_ISOLATION_PASS",
+                       "ACCOUNTING_RECONCILIATION_MVCC_PASS"):
+            self.assertIn(marker, helper)
