@@ -85,7 +85,7 @@ def compare_reconciliation(cur):
            ("reconciliation-typical","lab_000000000001"),
            ("reconciliation-foreign","lab_0000000004e1"),
            ("reconciliation-missing","lab_ffffffffffff"))
-    empty=[(None,)*9]
+    empty=[(None,)*9+('[]',)]
     expected={label: ([] if label.endswith(("foreign","missing")) else empty)
               for label,_ in cases}
     for label,user in cases:
@@ -122,7 +122,7 @@ def compare_reconciliation(cur):
                 for row,g in zip(result,range(120,19,-1)):
                     assert row[0] in ("192.0.2.249/32","192.0.2.249")
                     assert row[1]=="reconcile-perf-"+str(g)
-                    assert row[3:]==(2,0,0,2*g,4*g,True),"Candidate projection differs"
+                    assert row[3:9]==(2,0,0,2*g,4*g,True) and json.loads(row[9])==[],"Candidate projection differs"
                 assert all(result[i][2]>result[i+1][2] for i in range(100))
             else:
                 assert result==expected[label],"Account scope differs"
@@ -384,6 +384,14 @@ def verify_closed_overlap_projection(cur):
         assert len(result)==1
         assert result[0][:7]==(8,16,8,0,0,0,2)
         assert result[0][8:]==(0,1),"Expected one overlapping identity only"
+        cur.execute(actual_reconciliation_query(),params)
+        evidence=cur.fetchall()
+        assert len(evidence)==1 and evidence[0][:9]==(None,)*9
+        items=json.loads(evidence[0][9])
+        assert len(items)==1 and items[0]["sessionId"]=="nested"
+        assert items[0]["nasIp"] in ("192.0.2.251/32","192.0.2.251")
+        assert datetime.fromisoformat(items[0]["laterStartedAt"]).replace(tzinfo=timezone.utc)==datetime(2020,1,1,0,0,10,tzinfo=timezone.utc)
+        assert datetime.fromisoformat(items[0]["priorEndAt"]).replace(tzinfo=timezone.utc)==datetime(2020,1,1,0,1,40,tzinfo=timezone.utc)
         cur.execute("""
             DELETE FROM public.radacct
             WHERE username=%(user)s AND acctsessionid='nested'
@@ -393,6 +401,8 @@ def verify_closed_overlap_projection(cur):
         result=cur.fetchall()
         assert len(result)==1 and result[0][:7]==(5,10,5,0,0,0,2)
         assert result[0][8:]==(0,0),"Nonoverlap controls must remain clear"
+        cur.execute(actual_reconciliation_query(),params)
+        assert cur.fetchall()==[(None,)*9+("[]",)]
     finally:
         cur.execute("ROLLBACK TO SAVEPOINT closed_overlap_controls")
         cur.execute("RELEASE SAVEPOINT closed_overlap_controls")

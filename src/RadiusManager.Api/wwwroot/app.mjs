@@ -269,7 +269,10 @@ async function queryUsage(username) {
       // either read exposes candidates, or their counts disagree.
       const expected = snapshot.duplicateCandidateGroups;
       const count = reconciliation.groups.length.toLocaleString('en-US');
-      if (reconciliation.hasMore || count !== expected || reconciliation.groups.length > 0)
+      const overlapCount = reconciliation.overlapIdentities.length.toLocaleString('en-US');
+      if (reconciliation.hasMore || count !== expected || reconciliation.groups.length > 0 ||
+          reconciliation.overlapHasMore || overlapCount !== snapshot.overlapCandidateIdentities ||
+          reconciliation.overlapIdentities.length > 0)
         snapshot.finality = 'غير نهائي';
     } catch {
       if (!isCurrentUsage(generation, username)) return;

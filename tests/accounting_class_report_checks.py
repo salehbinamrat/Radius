@@ -53,6 +53,8 @@ class AccountingClassReportChecks(unittest.TestCase):
                        "ACCOUNTING_CLASS_START_DRIFT_GUARDED"):
             self.assertIn(marker, source)
         self.assertEqual(source.count('verify_class_report 4 0 0 1600 4200 0 1'), 2)
-        self.assertGreaterEqual(source.count("check_no_candidates"), 3)
+        self.assertGreaterEqual(source.count("check_no_candidates"), 2)
+        self.assertIn("ACCOUNTING_OVERLAP_EVIDENCE_PASS", source)
+        self.assertIn('len(r["overlapIdentities"])==1', source)
         self.assertLess(source.index("DELETE FROM radacct WHERE username=:"),
                         source.index("ACCOUNTING_CLASS_START_DRIFT_GUARDED"))

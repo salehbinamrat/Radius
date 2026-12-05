@@ -5,8 +5,12 @@ type ReconciliationGroup = {
   rows: string; openRows: string; anomalousRows: string;
   rawUpload: string; rawDownload: string; evidence: string;
 };
+type OverlapIdentity = {
+  nasIp: string; sessionId: string; laterStartedAt: string; priorEndAt: string;
+};
 type Reconciliation = { kind: 'error' } |
-  { kind: 'ready'; groups: ReconciliationGroup[]; hasMore: boolean };
+  { kind: 'ready'; groups: ReconciliationGroup[]; hasMore: boolean;
+    overlapIdentities: OverlapIdentity[]; overlapHasMore: boolean };
 
 type UsageSnapshot = {
   username: string;
@@ -39,9 +43,10 @@ function Metric({ title, value }: { title: string; value: string }) {
 function ReconciliationEvidence({ data }: { data?: Reconciliation }) {
   return <section aria-label="أدلة المصالحة المحاسبية" className="surface-card">
     <h3>أدلة المصالحة المحاسبية</h3>
-    <p className="section-note">قراءة مستقلة عن إجمالي الاستهلاك، وقد تتغير البيانات بين الطلبين. تعرض هذه القائمة مجموعات تطابق البداية فقط؛ مؤشر التداخل مستقل. لا دمج أو خصم للرصيد حتى عند تطابق اللقطات.</p>
+    <p className="section-note">قراءة مستقلة عن إجمالي الاستهلاك، وقد تتغير البيانات بين الطلبين. تعرض القائمتان دليل تطابق البداية ودليل التداخل بصورة مستقلة؛ لا تجمع أعدادهما. لا دمج أو خصم للرصيد حتى عند تطابق اللقطات.</p>
     {data?.kind !== 'ready' ? <p role="status" className="warning-note">تعذر التحقق من أدلة المصالحة. أعد الاستعلام؛ لا تعتبر عدم ظهور التفاصيل دليلا على عدم التكرار.</p> :
       <>
+        <h4>مجموعات تطابق بداية الجلسة</h4>
         {data.hasMore && <p role="status" className="warning-note">توجد مجموعات إضافية؛ المعروض أول 100 مجموعة فقط.</p>}
         {data.groups.length === 0 ? <p role="status">لم تظهر مجموعات مرشحة في قراءة الأدلة الحالية.</p> :
           <ul className="reconciliation-groups" style={{ listStyle: 'none', padding: 0, margin: 0 }}>
@@ -56,6 +61,20 @@ function ReconciliationEvidence({ data }: { data?: Reconciliation }) {
                 <Metric title="الشاذة" value={group.anomalousRows} />
                 <Metric title="الرفع الخام" value={group.rawUpload} />
                 <Metric title="التنزيل الخام" value={group.rawDownload} />
+              </div>
+            </li>)}
+          </ul>}
+        <h4>أدلة تداخل الجلسات المغلقة</h4>
+        <p className="section-note">دليل واحد لكل هوية NAS ومعرف جلسة مبلغ عنهما؛ ليس إثباتا لهوية واحدة أو قائمة بكل الفترات.</p>
+        {data.overlapHasMore && <p role="status" className="warning-note">توجد هويات متداخلة إضافية؛ المعروض أول 100 هوية فقط.</p>}
+        {data.overlapIdentities.length === 0 ? <p role="status">لم تظهر هويات متداخلة في قراءة الأدلة الحالية.</p> :
+          <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+            {data.overlapIdentities.map((item, index) => <li key={index} className="surface-card" style={{ marginBlock: '8px', overflowWrap: 'anywhere' }}>
+              <div className="usage-details">
+                <Metric title="معرف الجلسة" value={item.sessionId} />
+                <Metric title="NAS" value={item.nasIp} />
+                <Metric title="البداية اللاحقة (UTC)" value={item.laterStartedAt} />
+                <Metric title="نهاية الفترة السابقة (UTC)" value={item.priorEndAt} />
               </div>
             </li>)}
           </ul>}

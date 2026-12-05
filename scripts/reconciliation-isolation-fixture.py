@@ -60,6 +60,7 @@ def verify(user, groups, up, down, sessions):
     r = get(user, "reconciliation")
     assert r["labOnly"] is True and r["reconciliationApplied"] is False
     assert r["hasMore"] is False and r["limit"] == 100
+    assert r["overlapIdentities"] == [] and r["overlapHasMore"] is False
     assert len(r["groups"]) == groups, "Unexpected account candidate count"
     if groups:
         g = r["groups"][0]

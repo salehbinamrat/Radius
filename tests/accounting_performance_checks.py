@@ -95,7 +95,7 @@ class AccountingPerformanceChecks(unittest.TestCase):
                        "reconciliation-heavy", "reconciliation-typical",
                        "reconciliation-foreign", "reconciliation-missing",
                        "generate_series(1,120)", "assert len(result)==101",
-                       "row[3:]==(2,0,0,2*g,4*g,True)",
+                       "row[3:9]==(2,0,0,2*g,4*g,True)",
                        "ROLLBACK TO SAVEPOINT reconciliation_index_trial",
                        "ROLLBACK TO SAVEPOINT reconciliation_fixture",
                        "PERF RECONCILIATION PASS"):

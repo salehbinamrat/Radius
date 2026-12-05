@@ -12,6 +12,7 @@ class ReconciliationEvidenceChecks(unittest.TestCase):
                        "GROUP BY a.nasipaddress,a.acctsessionid,a.acctstarttime",
                        "HAVING COUNT(*) > 1", "LIMIT 101", "PageLimit = 100",
                        "identical-closed-snapshots", "mixed-or-incomplete-snapshots",
+                       "overlapIdentities", "overlapHasMore", "WHERE prior_end > acctstarttime",
                        "reconciliationApplied = false", "billingVerified = false",
                        "quotaEnforced = false"):
             self.assertIn(marker, s)
@@ -27,7 +28,7 @@ class ReconciliationEvidenceChecks(unittest.TestCase):
                        "ACCOUNTING_RECONCILIATION_EVIDENCE_PASS",
                        "verify_reconciliation_boundary 100", "verify_reconciliation_boundary 99",
                        "ACCOUNTING_RECONCILIATION_BOUNDARY_PASS",
-                       "reconciliation-isolation-fixture.py", "other_username"):
+                       "reconciliation-isolation-fixture.py", "other_username", "ACCOUNTING_OVERLAP_EVIDENCE_PASS"):
             self.assertIn(marker, script.read_text())
 
     def test_transaction_fixture_is_wired(self):

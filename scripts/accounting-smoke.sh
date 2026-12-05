@@ -66,6 +66,7 @@ import json,sys
 r=json.load(sys.stdin)
 assert r["username"]==sys.argv[1] and r["groups"]==[],r
 assert r["hasMore"] is False and r["limit"]==100 and r["labOnly"] is True,r
+assert r["overlapIdentities"]==[] and r["overlapHasMore"] is False,r
 assert r["reconciliationApplied"] is False and r["billingVerified"] is False and r["quotaEnforced"] is False,r
 ' "$username"
 }
@@ -381,7 +382,20 @@ SQL
   verify_class_report 4 0 0 1600 4200 0 1
   wire_report "" Stop 90 89 300 600
   verify_class_report 4 0 0 1600 4200 0 1
-  check_no_candidates
+  curl -fsS -u "$ADMIN_USER:$ADMIN_PASSWORD" "$reconciliation" | python3 -c '
+import json,sys,ipaddress,datetime
+r=json.load(sys.stdin)
+assert r["username"]==sys.argv[1] and r["groups"]==[] and r["hasMore"] is False,r
+assert r["overlapHasMore"] is False and len(r["overlapIdentities"])==1,r
+assert r["labOnly"] is True and r["reconciliationApplied"] is False and r["billingVerified"] is False and r["quotaEnforced"] is False,r
+g=r["overlapIdentities"][0]
+assert set(g)=={"nasIp","sessionId","laterStartedAt","priorEndAt"},g
+assert g["sessionId"]==sys.argv[2] and ipaddress.ip_interface(g["nasIp"])==ipaddress.ip_interface("192.0.2.246/32"),g
+def epoch(value):
+    dt=datetime.datetime.fromisoformat(value.replace("Z","+00:00"))
+    return int(dt.replace(tzinfo=datetime.timezone.utc).timestamp() if dt.tzinfo is None else dt.timestamp())
+assert epoch(g["laterStartedAt"])==int(sys.argv[3])+1 and epoch(g["priorEndAt"])==int(sys.argv[3])+90,g
+' "$username" "$sid" "$base"
   drift_rows=$(docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -U radius -d radius \
       -v username="$username" -v sid="$sid" -v base="$base" <<'SQL'
 SELECT count(*)::text||'|'||count(DISTINCT acctuniqueid)::text||'|'||
@@ -403,6 +417,7 @@ DELETE FROM radacct WHERE username=:'username' AND acctsessionid=:'sid'
 SQL
   verify 0 1000 3000 0 1
   check_no_candidates
+  echo 'ACCOUNTING_OVERLAP_EVIDENCE_PASS identities=1 raw_rows_preserved=true read_only=true'
   echo 'ACCOUNTING_CLASS_START_DRIFT_GUARDED delta_seconds=1 rows=2 exact_candidates=0 overlap_identities=1 raw_totals_preserved=true billing_ready=false quota_enforced=false'
 fi
 

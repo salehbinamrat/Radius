@@ -9,7 +9,7 @@ test('reconciliation renders evidence, rejects late card results and fails close
   let delayed=false, bad=false;
   const usage=(username)=>({username,totalBytes:1800,uploadBytes:600,downloadBytes:1200,
     sessions:2,openSessions:0,staleSessions:0,anomalousSessions:0,observedNas:1,
-    duplicateCandidateGroups:1,reportIsFinal:false,warning:'مرشح للتكرار'});
+    duplicateCandidateGroups:1,overlapCandidateIdentities:1,reportIsFinal:false,warning:'مرشح للتكرار'});
   const group={nasIp:'192.0.2.246/32',sessionId:'fixture-session',startedAt:'2026-01-01T00:00:00Z',
     rows:2,openRows:0,anomalousRows:0,rawUploadBytes:600,rawDownloadBytes:1200,evidence:'identical-closed-snapshots'};
   await page.route('**/api/lab-accounts/*/usage',async route=>{
@@ -20,7 +20,8 @@ test('reconciliation renders evidence, rejects late card results and fails close
     const username=new URL(route.request().url()).pathname.split('/')[3];
     if(delayed&&username===a){started();await gate;}
     await route.fulfill({json:{username:bad? a:username,groups:[group],limit:100,hasMore:false,
-      labOnly:true,reconciliationApplied:false,billingVerified:false,quotaEnforced:false}});
+      labOnly:true,reconciliationApplied:false,billingVerified:false,quotaEnforced:false,
+      overlapIdentities:[{nasIp:'192.0.2.246/32',sessionId:'overlap-fixture',laterStartedAt:'2026-01-01T00:00:01Z',priorEndAt:'2026-01-01T00:01:30Z'}],overlapHasMore:false}});
   });
   await page.goto('/');
   await expect(page.locator('#reactUsageReport')).toContainText('اختر كرتا');
@@ -36,6 +37,7 @@ test('reconciliation renders evidence, rejects late card results and fails close
   const report=page.locator('#reactUsageReport');
   await expect(report).toContainText('لقطات مغلقة متطابقة');
   await expect(report).toContainText('fixture-session');
+  await expect(report).toContainText('overlap-fixture');
   await expect(report).toContainText('غير نهائي');
   await expect(report).toContainText('لا دمج أو خصم');
   delayed=true;
@@ -53,6 +55,7 @@ test('reconciliation renders evidence, rejects late card results and fails close
   await page.locator('#loadUsage').click();
   await expect(report).toContainText('تعذر التحقق من أدلة المصالحة');
   await expect(report).not.toContainText('fixture-session');
+  await expect(report).not.toContainText('overlap-fixture');
   await expect(report).toContainText('غير نهائي');
   expect((await request.get('/api/lab-accounts/'+a+'/reconciliation')).status()).toBe(401);
 });
