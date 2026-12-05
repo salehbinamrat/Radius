@@ -74,7 +74,7 @@ def verify(root, baseline):
     build_packages = inventory((root / "radius-source-build-packages.txt").read_bytes(), inv["build"], "build")
     runtime_raw = (root / "radius-source-runtime-packages.txt").read_bytes()
     packages = inventory(runtime_raw, inv["runtime"], "runtime")
-    for shared in ("libexpat", "libffi", "libcrypto3", "libssl3", "busybox", "busybox-binsh", "ssl_client"):
+    for shared in ("libexpat", "libffi", "libcrypto3", "libssl3", "busybox", "busybox-binsh", "ssl_client", "xz-libs"):
         require({p for p in build_packages if re.match(re.escape(shared) + r"-[0-9]", p)} ==
                 {p for p in packages if re.match(re.escape(shared) + r"-[0-9]", p)},
                 "Build/runtime " + shared + " version mismatch")
