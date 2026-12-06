@@ -160,5 +160,23 @@ class AccountingPerformanceChecks(unittest.TestCase):
             self.assertIn(marker,section)
         self.assertIn("        compare_concurrent_reconciliation(conn,db)",source)
 
+    def test_extrema_trial_preserves_validity_and_does_not_change_runtime(self):
+        source=(ROOT/"tests/accounting_query_performance.py").read_text()
+        trial=source.split("def reconciliation_extrema_candidate():",1)[1].split("def compare_shared_reconciliation(cur):",1)[0]
+        for marker in ("query=actual_reconciliation_query()", "re.subn", "count==1",
+                       "MIN(a.{field}) = MAX(a.{field})", "BOOL_AND",
+                       'for budget in (original,"64kB","256kB","1MB")',
+                       "before==after==repeat==expected",
+                       "ROLLBACK TO SAVEPOINT extrema_budget",
+                       "cur.fetchone()==(original,)", "cur.rowcount==36",
+                       "row[8] is (g==1)", "PERF EXTREMA CONTROLS PASS",
+                       "ROLLBACK TO SAVEPOINT extrema_controls"):
+            self.assertIn(marker,trial)
+        self.assertIn("            verify_reconciliation_extrema_controls(cur)",source)
+        self.assertIn('trial_reconciliation_extrema(cur,params,"extrema-boundary-101",expected)',source)
+        api=(ROOT/"src/RadiusManager.Api/LabReconciliationEndpoints.cs").read_text()
+        self.assertIn("COUNT(DISTINCT (a.acctupdatetime,a.acctstoptime,",api)
+        self.assertNotIn("MIN(a.acctupdatetime)",api)
+
 if __name__=="__main__":
     unittest.main()
