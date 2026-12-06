@@ -167,51 +167,47 @@ def compare_reconciliation(cur):
           "sql_rows=101 exact_projection=true scope_controls=true index_rolled_back=true",flush=True)
 
 
-def shared_reconciliation_candidate():
-    # Experiment only: retain the actual shipped API SQL as the baseline.
-    # Share one grouped scan; preserve both independent limits and witnesses.
+def previous_reconciliation_query():
+    # Frozen A02.03Z SQL from main 2720b51d; not derived from the current API.
+    # Retained as an independent reference for the adopted shared grouping.
     return """
-        SELECT result.*
-        FROM public.app_lab_accounts l
-        CROSS JOIN LATERAL (
-            WITH grouped AS MATERIALIZED (
-                SELECT a.nasipaddress,a.acctsessionid,a.acctstarttime,
-                    COUNT(*) AS row_count,
-                    COUNT(*) FILTER (WHERE a.acctstoptime IS NULL) AS open_rows,
-                    COUNT(*) FILTER (WHERE public.app_accounting_row_anomalous(a)) AS anomalous_rows,
-                    SUM(GREATEST(COALESCE(a.acctinputoctets,0),0)::numeric) AS raw_upload,
-                    SUM(GREATEST(COALESCE(a.acctoutputoctets,0),0)::numeric) AS raw_download,
-                    (BOOL_AND(a.acctstoptime IS NOT NULL
-                        AND a.acctupdatetime IS NOT NULL
-                        AND a.acctsessiontime IS NOT NULL AND a.acctsessiontime >= 0
-                        AND NOT public.app_accounting_row_anomalous(a))
-                        AND COUNT(DISTINCT (a.acctupdatetime,a.acctstoptime,
-                            a.acctsessiontime,a.acctinputoctets,a.acctoutputoctets)) = 1) AS identical_closed,
-                    MAX(a.acctstoptime) FILTER (WHERE a.acctstoptime > a.acctstarttime) AS stopped_at
-                FROM public.radacct a
-                WHERE a.username=l.username
-                  AND a.nasipaddress IS NOT NULL AND a.acctsessionid IS NOT NULL
-                  AND a.acctsessionid <> '' AND a.acctstarttime IS NOT NULL
-                GROUP BY a.nasipaddress,a.acctsessionid,a.acctstarttime
-            )
-            SELECT g.nas_ip,g.session_id,g.started_at,g.row_count,
-                   g.open_rows,g.anomalous_rows,g.raw_upload,g.raw_download,
-                   g.identical_closed,evidence.items
-            FROM (SELECT 1) seed
-            LEFT JOIN LATERAL (
-                SELECT nasipaddress::text AS nas_ip,acctsessionid AS session_id,
-                    acctstarttime AS started_at,row_count,open_rows,anomalous_rows,
-                    raw_upload,raw_download,identical_closed
-                FROM grouped
-                WHERE row_count > 1
-                ORDER BY acctstarttime DESC,nasipaddress::text COLLATE "C",acctsessionid COLLATE "C"
-                LIMIT 101
-            ) g ON true
-            CROSS JOIN LATERAL (
-                WITH closed_intervals AS (
-                    SELECT nasipaddress,acctsessionid,acctstarttime,stopped_at
-                    FROM grouped WHERE stopped_at IS NOT NULL
-                ), ordered_intervals AS (
+                SELECT g.nas_ip, g.session_id, g.started_at, g.row_count,
+                       g.open_rows, g.anomalous_rows, g.raw_upload, g.raw_download,
+                       g.identical_closed, evidence.items
+                FROM public.app_lab_accounts l
+                LEFT JOIN LATERAL (
+                    SELECT a.nasipaddress::text AS nas_ip, a.acctsessionid AS session_id,
+                           a.acctstarttime AS started_at, COUNT(*) AS row_count,
+                           COUNT(*) FILTER (WHERE a.acctstoptime IS NULL) AS open_rows,
+                           COUNT(*) FILTER (WHERE public.app_accounting_row_anomalous(a)) AS anomalous_rows,
+                           SUM(GREATEST(COALESCE(a.acctinputoctets,0),0)::numeric) AS raw_upload,
+                           SUM(GREATEST(COALESCE(a.acctoutputoctets,0),0)::numeric) AS raw_download,
+                           (BOOL_AND(a.acctstoptime IS NOT NULL
+                              AND a.acctupdatetime IS NOT NULL
+                              AND a.acctsessiontime IS NOT NULL AND a.acctsessiontime >= 0
+                              AND NOT public.app_accounting_row_anomalous(a))
+                            AND COUNT(DISTINCT (a.acctupdatetime,a.acctstoptime,
+                                a.acctsessiontime,a.acctinputoctets,a.acctoutputoctets)) = 1) AS identical_closed
+                    FROM public.radacct a
+                    WHERE a.username=l.username
+                      AND a.nasipaddress IS NOT NULL AND a.acctsessionid IS NOT NULL
+                      AND a.acctsessionid <> '' AND a.acctstarttime IS NOT NULL
+                    GROUP BY a.nasipaddress,a.acctsessionid,a.acctstarttime
+                    HAVING COUNT(*) > 1
+                    ORDER BY a.acctstarttime DESC, a.nasipaddress::text COLLATE "C", a.acctsessionid COLLATE "C"
+                    LIMIT 101
+                ) g ON true
+                CROSS JOIN LATERAL (
+                    WITH closed_intervals AS (
+                        SELECT a.nasipaddress,a.acctsessionid,a.acctstarttime,
+                               MAX(a.acctstoptime) AS stopped_at
+                        FROM public.radacct a
+                        WHERE a.username=l.username
+                          AND a.nasipaddress IS NOT NULL AND a.acctsessionid IS NOT NULL
+                          AND a.acctsessionid <> '' AND a.acctstarttime IS NOT NULL
+                          AND a.acctstoptime > a.acctstarttime
+                        GROUP BY a.nasipaddress,a.acctsessionid,a.acctstarttime
+                    ), ordered_intervals AS (
                         SELECT nasipaddress,acctsessionid,acctstarttime,
                                MAX(stopped_at) OVER (
                                    PARTITION BY nasipaddress,acctsessionid
@@ -237,17 +233,15 @@ def shared_reconciliation_candidate():
                         'laterStartedAt',later_start,'priorEndAt',prior_end)
                         ORDER BY later_start DESC,nas_ip COLLATE "C",session_id COLLATE "C"),'[]'::jsonb)::text AS items
                     FROM bounded
-
-            ) evidence
-        ) result
-        WHERE l.username=%(user)s
-        ORDER BY result.started_at DESC,result.nas_ip COLLATE "C",result.session_id COLLATE "C"
+                ) evidence
+                WHERE l.username=%(user)s
+                ORDER BY g.started_at DESC, g.nas_ip COLLATE "C", g.session_id COLLATE "C"
     """
 
 
 def compare_shared_reconciliation(cur):
-    baseline=actual_reconciliation_query()
-    candidate=shared_reconciliation_candidate()
+    baseline=previous_reconciliation_query()
+    candidate=actual_reconciliation_query()
     cases=(("shared-heavy","lab_000000000000"),("shared-typical","lab_000000000001"),
            ("shared-foreign","lab_0000000004e1"),("shared-missing","lab_ffffffffffff"))
     def paired(label,user,expected):
@@ -305,6 +299,20 @@ def compare_shared_reconciliation(cur):
                 assert datetime.fromisoformat(item["priorEndAt"]).replace(tzinfo=timezone.utc)==epoch+timedelta(seconds=g*100+60)
             assert sample(cur,candidate,params,label,"shared-candidate")==expected
             assert sample(cur,baseline,params,label,"shared-repeat")==expected
+            if count==101:
+                # Exercise sort/materialization spill at a deliberately low,
+                # transaction-local memory budget; do not tune production.
+                cur.execute("SELECT current_setting('work_mem')")
+                original=cur.fetchone()[0]
+                try:
+                    cur.execute("SET LOCAL work_mem='64kB'")
+                    assert sample(cur,baseline,params,label,"shared-lowmem-before")==expected
+                    assert sample(cur,candidate,params,label,"shared-lowmem-actual")==expected
+                    assert sample(cur,baseline,params,label,"shared-lowmem-repeat")==expected
+                finally:
+                    cur.execute("SELECT set_config('work_mem',%s,true)",(original,))
+                    cur.fetchone()
+                print("PERF SHARED RECONCILIATION LOWMEM PASS work_mem=64kB exact_projection=true restored=true",flush=True)
             if count>99:
                 cur.execute("DELETE FROM public.radacct WHERE username=%(user)s AND acctsessionid=%(sid)s",
                             {"user":heavy,"sid":"shared-reconcile-"+str(count)})
@@ -317,7 +325,7 @@ def compare_shared_reconciliation(cur):
     cur.execute("SELECT count(*) FROM public.radacct")
     assert cur.fetchone()==(100000,)
     paired("shared-heavy-restored",heavy,empty)
-    print("PERF SHARED RECONCILIATION PASS boundaries=99,100,101 exact_projection=true scope_controls=true rollback=true candidate_only=true",flush=True)
+    print("PERF SHARED RECONCILIATION PASS boundaries=99,100,101 exact_projection=true scope_controls=true rollback=true actual_api_query=true",flush=True)
 
 
 def trial_usage_guard_index(cur, guarded, cases, snapshot):
@@ -575,6 +583,9 @@ def sample(cur,query,params,label,phase):
     rows=cur.fetchall()
     timings=[]
     blocks=[]
+    temp_reads=[]
+    temp_writes=[]
+    sort_memory=[]
     used=set()
     # One warm-up and five measured executions. Timing and buffers refer to
     # PostgreSQL execution, not network/UI latency. No forced planner setting.
@@ -585,11 +596,20 @@ def sample(cur,query,params,label,phase):
         if i:
             timings.append(float(report["Execution Time"]))
             blocks.append(int(plan.get("Shared Hit Blocks",0))+int(plan.get("Shared Read Blocks",0)))
+            temp_reads.append(int(plan.get("Temp Read Blocks",0)))
+            temp_writes.append(int(plan.get("Temp Written Blocks",0)))
+            def peak_sort_kb(node):
+                own=int(node.get("Sort Space Used",0)) if node.get("Sort Space Type")=="Memory" else 0
+                return max([own]+[peak_sort_kb(child) for child in node.get("Plans",[])])
+            sort_memory.append(peak_sort_kb(plan))
             used.update(indexes(plan))
     metric={"phase":phase,"case":label,"rows":len(rows),
             "median_ms":round(statistics.median(timings),4),
             "max_ms":round(max(timings),4),
-            "median_shared_blocks":statistics.median(blocks),"indexes":sorted(used)}
+            "median_shared_blocks":statistics.median(blocks),
+            "median_temp_read_blocks":statistics.median(temp_reads),
+            "median_temp_written_blocks":statistics.median(temp_writes),
+            "max_observed_sort_node_kb":max(sort_memory),"indexes":sorted(used)}
     print("PERF "+json.dumps(metric,sort_keys=True),flush=True)
     return rows
 
