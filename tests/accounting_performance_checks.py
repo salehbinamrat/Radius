@@ -139,5 +139,20 @@ class AccountingPerformanceChecks(unittest.TestCase):
         for marker in ("median_temp_read_blocks", "median_temp_written_blocks", "max_observed_sort_node_kb"):
             self.assertIn(marker,source)
 
+    def test_concurrent_reconciliation_uses_real_query_and_mixed_evidence(self):
+        source=(ROOT/"tests/accounting_query_performance.py").read_text()
+        section=source.split("def compare_concurrent_reconciliation(conn,db):",1)[1].split("def main():",1)[0]
+        for marker in ("previous=previous_reconciliation_query()", "current=actual_reconciliation_query()",
+                       "cur.rowcount==303", "verify_snapshot(rows)", "row[9]==original[9]",
+                       'isolation_level="REPEATABLE READ",readonly=True',
+                       "ThreadPoolExecutor(max_workers=6)", "rounds=5",
+                       "rows==cur.fetchall()", "cur.rowcount==2", "cur.fetchone()==(300,300)",
+                       'run_phase(previous,current,"previous")', 'run_phase(current,previous,"shared")',
+                       "verify_final(0)", "other_initial", "scope_controls=30",
+                       "write_transactions=500 updated_rows=1000 paired_reads=100",
+                       "PERF RECONCILIATION CONCURRENT CLEANUP PASS", "fixture_rows_removed=303"):
+            self.assertIn(marker,section)
+        self.assertIn("        compare_concurrent_reconciliation(conn,db)",source)
+
 if __name__=="__main__":
     unittest.main()
