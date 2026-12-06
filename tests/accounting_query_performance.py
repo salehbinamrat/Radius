@@ -946,6 +946,7 @@ def compare_concurrent_reconciliation(conn,db):
     # Use independent synthetic closed sessions; never mutate a real account.
     previous=previous_reconciliation_query()
     current=actual_reconciliation_query()
+    extrema=reconciliation_extrema_candidate()
     heavy={"user":"lab_000000000000"}
     other={"user":"lab_000000000001"}
     prefix="reconcile-concurrent-"
@@ -1029,7 +1030,7 @@ def compare_concurrent_reconciliation(conn,db):
             assert cur.fetchone()==(100303,)
         conn.commit()
 
-    def run_phase(primary,reference,phase):
+    def run_phase(primary,reference,phase,budget=None):
         barrier=threading.Barrier(6,timeout=60)
         def worker(number):
             connection=None
@@ -1039,6 +1040,16 @@ def compare_concurrent_reconciliation(conn,db):
                 if number>=4:
                     connection.set_session(isolation_level="REPEATABLE READ",readonly=True)
                 with connection.cursor() as cur:
+                    if number>=4:
+                        cur.execute("SHOW work_mem")
+                        default_budget=cur.fetchone()[0]
+                        connection.commit()
+
+                    def apply_read_budget():
+                        if budget is not None:
+                            cur.execute("SELECT set_config('work_mem',%s,true)",(budget,))
+                            assert cur.fetchone()==(budget,), "Concurrent reconciliation work_mem not applied"
+
                     for _ in range(rounds):
                         barrier.wait()
                         if number<4:
@@ -1056,6 +1067,7 @@ def compare_concurrent_reconciliation(conn,db):
                                 timings.append((time.perf_counter()-started)*1000)
                         else:
                             for _ in range(10):
+                                apply_read_budget()
                                 started=time.perf_counter()
                                 cur.execute(primary,heavy)
                                 rows=cur.fetchall()
@@ -1067,12 +1079,17 @@ def compare_concurrent_reconciliation(conn,db):
                             for params,expected in ((other,other_initial),
                                     ({"user":"lab_0000000004e1"},[]),
                                     ({"user":"lab_ffffffffffff"},[])):
+                                apply_read_budget()
                                 cur.execute(primary,params)
                                 assert cur.fetchall()==expected,"Concurrent reconciliation scope escaped"
                                 cur.execute(reference,params)
                                 assert cur.fetchall()==expected
                                 connection.commit()
                         barrier.wait()
+                    if number>=4:
+                        cur.execute("SHOW work_mem")
+                        assert cur.fetchone()==(default_budget,), "Concurrent reconciliation work_mem escaped"
+                        connection.commit()
                 return timings
             except BaseException:
                 barrier.abort()
@@ -1090,6 +1107,7 @@ def compare_concurrent_reconciliation(conn,db):
             assert len(values)==(500 if kind=="write" else 100)
             print("PERF RECONCILIATION CONCURRENT "+json.dumps({
                 "phase":phase,"kind":kind,"operations":len(values),
+                "reader_work_mem":budget or "default",
                 "median_ms":round(statistics.median(values),4),
                 "p95_ms":round(values[math.ceil(len(values)*.95)-1],4),
                 "max_ms":round(values[-1],4),
@@ -1099,9 +1117,7 @@ def compare_concurrent_reconciliation(conn,db):
         verify_final(rounds)
         print(f"PERF RECONCILIATION CONCURRENT PASS phase={phase} write_transactions=500 updated_rows=1000 paired_reads=100 scope_controls=30 exact_projection=true",flush=True)
 
-    try:
-        verify_final(0)
-        run_phase(previous,current,"previous")
+    def reset_fixture():
         with conn.cursor() as cur:
             cur.execute("""
                 UPDATE public.radacct
@@ -1115,7 +1131,18 @@ def compare_concurrent_reconciliation(conn,db):
             cur.execute("ANALYZE public.radacct")
         conn.commit()
         verify_final(0)
+
+    try:
+        verify_final(0)
+        run_phase(previous,current,"previous")
+        reset_fixture()
         run_phase(current,previous,"shared")
+        reset_fixture()
+        run_phase(current,extrema,"shared-64kB","64kB")
+        reset_fixture()
+        run_phase(extrema,current,"extrema-64kB","64kB")
+        print("PERF EXTREMA CONCURRENT PASS exact_projection=true "
+              "work_mem=64kB candidate_only=true",flush=True)
     finally:
         conn.rollback()
         with conn.cursor() as cur:
@@ -1132,7 +1159,7 @@ def compare_concurrent_reconciliation(conn,db):
                 cur.execute(current,params)
                 assert cur.fetchall()==empty
         conn.commit()
-    print("PERF RECONCILIATION CONCURRENT CLEANUP PASS base_rows=100000 fixture_rows_removed=303 two_phases=true",flush=True)
+    print("PERF RECONCILIATION CONCURRENT CLEANUP PASS base_rows=100000 fixture_rows_removed=303 phases=4",flush=True)
 
 
 def main():

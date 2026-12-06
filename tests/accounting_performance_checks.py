@@ -178,5 +178,19 @@ class AccountingPerformanceChecks(unittest.TestCase):
         self.assertIn("COUNT(DISTINCT (a.acctupdatetime,a.acctstoptime,",api)
         self.assertNotIn("MIN(a.acctupdatetime)",api)
 
+    def test_concurrent_extrema_uses_bounded_read_only_trials(self):
+        source=(ROOT/"tests/accounting_query_performance.py").read_text()
+        section=source.split("def compare_concurrent_reconciliation(conn,db):",1)[1].split("def main():",1)[0]
+        for marker in ('extrema=reconciliation_extrema_candidate()',
+                       'run_phase(current,extrema,"shared-64kB","64kB")',
+                       'run_phase(extrema,current,"extrema-64kB","64kB")',
+                       "set_config('work_mem',%s,true)",
+                       'cur.fetchone()==(default_budget,)',
+                       'PERF EXTREMA CONCURRENT PASS',
+                       "fixture_rows_removed=303 phases=4"):
+            self.assertIn(marker,section)
+        self.assertEqual(section.count("apply_read_budget()"),3)
+        self.assertEqual(section.count("reset_fixture()"),4)
+
 if __name__=="__main__":
     unittest.main()
