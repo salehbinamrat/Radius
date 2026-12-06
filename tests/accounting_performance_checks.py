@@ -120,19 +120,24 @@ class AccountingPerformanceChecks(unittest.TestCase):
                        "PERF CLOSED OVERLAP CONTROLS PASS"):
             self.assertIn(marker,source)
 
-    def test_shared_reconciliation_trial_is_candidate_only(self):
+    def test_shared_reconciliation_uses_live_query_and_independent_reference(self):
         source=(ROOT/"tests/accounting_query_performance.py").read_text()
-        trial=source.split("def shared_reconciliation_candidate():",1)[1].split("def trial_usage_guard_index(",1)[0]
-        for marker in ("WITH grouped AS MATERIALIZED", "FROM grouped",
-                       "baseline=actual_reconciliation_query()", "before==after==repeat==expected",
+        trial=source.split("def previous_reconciliation_query():",1)[1].split("def trial_usage_guard_index(",1)[0]
+        for marker in ("baseline=previous_reconciliation_query()", "candidate=actual_reconciliation_query()",
+                       "before==after==repeat==expected",
                        "for count in (101,100,99)", "cur.fetchone()[8:]==(count,count)",
                        "ROLLBACK TO SAVEPOINT shared_reconciliation_trial",
-                       "PERF SHARED RECONCILIATION PASS", "candidate_only=true"):
+                       "PERF SHARED RECONCILIATION PASS", "actual_api_query=true",
+                       "SET LOCAL work_mem='64kB'", "PERF SHARED RECONCILIATION LOWMEM PASS",
+                       "set_config('work_mem',%s,true)"):
             self.assertIn(marker,trial)
-        self.assertEqual(trial.split("def compare_shared_reconciliation",1)[0].count("FROM public.radacct a"),1)
+        self.assertEqual(trial.split("def compare_shared_reconciliation",1)[0].count("FROM public.radacct a"),2)
         self.assertIn("            compare_shared_reconciliation(cur)",source)
         api=(ROOT/"src/RadiusManager.Api/LabReconciliationEndpoints.cs").read_text()
-        self.assertNotIn("WITH grouped AS MATERIALIZED",api)
+        self.assertIn("WITH grouped AS MATERIALIZED",api)
+        self.assertEqual(api.count("FROM public.radacct a"),1)
+        for marker in ("median_temp_read_blocks", "median_temp_written_blocks", "max_observed_sort_node_kb"):
+            self.assertIn(marker,source)
 
 if __name__=="__main__":
     unittest.main()

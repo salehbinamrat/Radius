@@ -10,7 +10,7 @@ class ReconciliationEvidenceChecks(unittest.TestCase):
         self.assertEqual(s.count("ExecuteReaderAsync(ct)"), 1)
         for marker in ("LEFT JOIN LATERAL", "a.username=l.username", "l.username=@name",
                        "GROUP BY a.nasipaddress,a.acctsessionid,a.acctstarttime",
-                       "HAVING COUNT(*) > 1", "LIMIT 101", "PageLimit = 100",
+                       "WITH grouped AS MATERIALIZED", "WHERE row_count > 1", "LIMIT 101", "PageLimit = 100",
                        "identical-closed-snapshots", "mixed-or-incomplete-snapshots",
                        "overlapIdentities", "overlapHasMore", "WHERE prior_end > acctstarttime",
                        "reconciliationApplied = false", "billingVerified = false",
