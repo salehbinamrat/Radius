@@ -167,6 +167,159 @@ def compare_reconciliation(cur):
           "sql_rows=101 exact_projection=true scope_controls=true index_rolled_back=true",flush=True)
 
 
+def shared_reconciliation_candidate():
+    # Experiment only: retain the actual shipped API SQL as the baseline.
+    # Share one grouped scan; preserve both independent limits and witnesses.
+    return """
+        SELECT result.*
+        FROM public.app_lab_accounts l
+        CROSS JOIN LATERAL (
+            WITH grouped AS MATERIALIZED (
+                SELECT a.nasipaddress,a.acctsessionid,a.acctstarttime,
+                    COUNT(*) AS row_count,
+                    COUNT(*) FILTER (WHERE a.acctstoptime IS NULL) AS open_rows,
+                    COUNT(*) FILTER (WHERE public.app_accounting_row_anomalous(a)) AS anomalous_rows,
+                    SUM(GREATEST(COALESCE(a.acctinputoctets,0),0)::numeric) AS raw_upload,
+                    SUM(GREATEST(COALESCE(a.acctoutputoctets,0),0)::numeric) AS raw_download,
+                    (BOOL_AND(a.acctstoptime IS NOT NULL
+                        AND a.acctupdatetime IS NOT NULL
+                        AND a.acctsessiontime IS NOT NULL AND a.acctsessiontime >= 0
+                        AND NOT public.app_accounting_row_anomalous(a))
+                        AND COUNT(DISTINCT (a.acctupdatetime,a.acctstoptime,
+                            a.acctsessiontime,a.acctinputoctets,a.acctoutputoctets)) = 1) AS identical_closed,
+                    MAX(a.acctstoptime) FILTER (WHERE a.acctstoptime > a.acctstarttime) AS stopped_at
+                FROM public.radacct a
+                WHERE a.username=l.username
+                  AND a.nasipaddress IS NOT NULL AND a.acctsessionid IS NOT NULL
+                  AND a.acctsessionid <> '' AND a.acctstarttime IS NOT NULL
+                GROUP BY a.nasipaddress,a.acctsessionid,a.acctstarttime
+            )
+            SELECT g.nas_ip,g.session_id,g.started_at,g.row_count,
+                   g.open_rows,g.anomalous_rows,g.raw_upload,g.raw_download,
+                   g.identical_closed,evidence.items
+            FROM (SELECT 1) seed
+            LEFT JOIN LATERAL (
+                SELECT nasipaddress::text AS nas_ip,acctsessionid AS session_id,
+                    acctstarttime AS started_at,row_count,open_rows,anomalous_rows,
+                    raw_upload,raw_download,identical_closed
+                FROM grouped
+                WHERE row_count > 1
+                ORDER BY acctstarttime DESC,nasipaddress::text COLLATE "C",acctsessionid COLLATE "C"
+                LIMIT 101
+            ) g ON true
+            CROSS JOIN LATERAL (
+                WITH closed_intervals AS (
+                    SELECT nasipaddress,acctsessionid,acctstarttime,stopped_at
+                    FROM grouped WHERE stopped_at IS NOT NULL
+                ), ordered_intervals AS (
+                        SELECT nasipaddress,acctsessionid,acctstarttime,
+                               MAX(stopped_at) OVER (
+                                   PARTITION BY nasipaddress,acctsessionid
+                                   ORDER BY acctstarttime
+                                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                               ) AS prior_end
+                        FROM closed_intervals
+                    ), witnesses AS (
+                        SELECT DISTINCT ON (nasipaddress,acctsessionid)
+                               nasipaddress,acctsessionid,acctstarttime,prior_end
+                        FROM ordered_intervals
+                        WHERE prior_end > acctstarttime
+                        ORDER BY nasipaddress,acctsessionid,acctstarttime
+                    ), bounded AS (
+                        SELECT nasipaddress::text AS nas_ip,acctsessionid AS session_id,
+                               acctstarttime AS later_start,prior_end
+                        FROM witnesses
+                        ORDER BY acctstarttime DESC,nasipaddress::text COLLATE "C",acctsessionid COLLATE "C"
+                        LIMIT 101
+                    )
+                    SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                        'nasIp',nas_ip,'sessionId',session_id,
+                        'laterStartedAt',later_start,'priorEndAt',prior_end)
+                        ORDER BY later_start DESC,nas_ip COLLATE "C",session_id COLLATE "C"),'[]'::jsonb)::text AS items
+                    FROM bounded
+
+            ) evidence
+        ) result
+        WHERE l.username=%(user)s
+        ORDER BY result.started_at DESC,result.nas_ip COLLATE "C",result.session_id COLLATE "C"
+    """
+
+
+def compare_shared_reconciliation(cur):
+    baseline=actual_reconciliation_query()
+    candidate=shared_reconciliation_candidate()
+    cases=(("shared-heavy","lab_000000000000"),("shared-typical","lab_000000000001"),
+           ("shared-foreign","lab_0000000004e1"),("shared-missing","lab_ffffffffffff"))
+    def paired(label,user,expected):
+        params={"user":user}
+        before=sample(cur,baseline,params,label,"shared-before")
+        after=sample(cur,candidate,params,label,"shared-candidate")
+        repeat=sample(cur,baseline,params,label,"shared-repeat")
+        assert before==after==repeat==expected,"Shared reconciliation projection differs: "+label
+
+    empty=[(None,)*9+("[]",)]
+    for label,user in cases:
+        paired(label,user,[] if label.endswith(("foreign","missing")) else empty)
+
+    # Both pages independently span 99, 100 and 101 identities. Each
+    # fixture identity has two exact-start snapshots and a later interval.
+    # This creates mixed lists, not just two independent empty controls.
+    heavy=cases[0][1]
+    params={"user":heavy}
+    cur.execute("SAVEPOINT shared_reconciliation_trial")
+    try:
+        cur.execute("""
+            INSERT INTO public.radacct(acctsessionid,acctuniqueid,username,nasipaddress,
+                acctstarttime,acctupdatetime,acctstoptime,acctsessiontime,
+                acctinputoctets,acctoutputoctets)
+            SELECT 'shared-reconcile-'||g,md5('shared-reconcile-'||g||'-'||n),
+                %(user)s,'192.0.2.250'::inet,
+                '2020-01-01 00:00:00+00'::timestamptz+(g*100+CASE WHEN n=3 THEN 1 ELSE 0 END)*interval '1 second',
+                '2020-01-01 00:00:00+00'::timestamptz+(g*100+60)*interval '1 second',
+                '2020-01-01 00:00:00+00'::timestamptz+(g*100+60)*interval '1 second',
+                CASE WHEN n=3 THEN 59 ELSE 60 END,g,g*2
+            FROM generate_series(1,101) g CROSS JOIN generate_series(1,3) n
+        """,params)
+        assert cur.rowcount==303
+        for count in (101,100,99):
+            label="shared-boundary-"+str(count)
+            cur.execute("ANALYZE public.radacct")
+            # Independent expectations for identities, ordering, timestamps,
+            # raw counters and the exact/overlap counts in the live usage SQL.
+            cur.execute(actual_usage_query(),params)
+            assert cur.fetchone()[8:]==(count,count)
+            expected=sample(cur,baseline,params,label,"shared-before")
+            assert len(expected)==count
+            items=json.loads(expected[0][9])
+            assert len(items)==count
+            epoch=datetime(2020,1,1,tzinfo=timezone.utc)
+            for row,item,g in zip(expected,items,range(count,0,-1)):
+                assert row[0] in ("192.0.2.250/32","192.0.2.250")
+                assert row[1]=="shared-reconcile-"+str(g)
+                assert row[2].replace(tzinfo=timezone.utc)==epoch+timedelta(seconds=g*100)
+                assert row[3:9]==(2,0,0,2*g,4*g,True)
+                assert json.loads(row[9])==items
+                assert set(item)=={"nasIp","sessionId","laterStartedAt","priorEndAt"}
+                assert item["nasIp"]==row[0] and item["sessionId"]==row[1]
+                assert datetime.fromisoformat(item["laterStartedAt"]).replace(tzinfo=timezone.utc)==epoch+timedelta(seconds=g*100+1)
+                assert datetime.fromisoformat(item["priorEndAt"]).replace(tzinfo=timezone.utc)==epoch+timedelta(seconds=g*100+60)
+            assert sample(cur,candidate,params,label,"shared-candidate")==expected
+            assert sample(cur,baseline,params,label,"shared-repeat")==expected
+            if count>99:
+                cur.execute("DELETE FROM public.radacct WHERE username=%(user)s AND acctsessionid=%(sid)s",
+                            {"user":heavy,"sid":"shared-reconcile-"+str(count)})
+                assert cur.rowcount==3
+        for label,user in cases[1:]:
+            paired(label+"-mixed",user,[] if label.endswith(("foreign","missing")) else empty)
+    finally:
+        cur.execute("ROLLBACK TO SAVEPOINT shared_reconciliation_trial")
+        cur.execute("RELEASE SAVEPOINT shared_reconciliation_trial")
+    cur.execute("SELECT count(*) FROM public.radacct")
+    assert cur.fetchone()==(100000,)
+    paired("shared-heavy-restored",heavy,empty)
+    print("PERF SHARED RECONCILIATION PASS boundaries=99,100,101 exact_projection=true scope_controls=true rollback=true candidate_only=true",flush=True)
+
+
 def trial_usage_guard_index(cur, guarded, cases, snapshot):
     # Candidate only: same real API query, same data, no planner forcing.
     # Roll back the partial index before any subsequent fixture or workload.
@@ -710,6 +863,7 @@ def main():
             for name,size in cur.fetchall():
                 print(f"PERF INDEX {name} bytes={size}",flush=True)
             compare_reconciliation(cur)
+            compare_shared_reconciliation(cur)
             compare_usage_guard(cur)
             verify_closed_overlap_projection(cur)
         # Everything, including candidate indexes and data, is rolled back.
