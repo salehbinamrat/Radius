@@ -59,7 +59,9 @@ export function buildReconciliationViewSnapshot(username, result) {
       result.reconciliationApplied !== false || result.billingVerified !== false ||
       result.quotaEnforced !== false || result.limit !== 100 ||
       typeof result.hasMore !== 'boolean' || !Array.isArray(result.groups) ||
-      result.groups.length > 100 || (result.hasMore && result.groups.length !== 100)) fail();
+      result.groups.length > 100 || (result.hasMore && result.groups.length !== 100) ||
+      typeof result.overlapHasMore !== 'boolean' || !Array.isArray(result.overlapIdentities) ||
+      result.overlapIdentities.length > 100 || (result.overlapHasMore && result.overlapIdentities.length !== 100)) fail();
   const count = value => Number.isSafeInteger(value) && value >= 0;
   const bytes = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
   const groups = result.groups.map(g => {
@@ -80,5 +82,21 @@ export function buildReconciliationViewSnapshot(username, result) {
         ? 'لقطات مغلقة متطابقة' : 'لقطات مختلفة أو غير مكتملة',
     };
   });
-  return { kind: 'ready', groups, hasMore: result.hasMore };
+  const seen = new Set();
+  const overlapIdentities = result.overlapIdentities.map(g => {
+    if (!g || typeof g.nasIp !== 'string' || !g.nasIp.trim() ||
+        typeof g.sessionId !== 'string' || !g.sessionId.trim() ||
+        typeof g.laterStartedAt !== 'string' || typeof g.priorEndAt !== 'string' ||
+        !Number.isFinite(Date.parse(g.laterStartedAt)) ||
+        !Number.isFinite(Date.parse(g.priorEndAt)) ||
+        Date.parse(g.priorEndAt) <= Date.parse(g.laterStartedAt)) fail();
+    const key = JSON.stringify([g.nasIp, g.sessionId]);
+    if (seen.has(key)) fail();
+    seen.add(key);
+    return { nasIp: g.nasIp, sessionId: g.sessionId,
+      laterStartedAt: new Date(g.laterStartedAt).toISOString(),
+      priorEndAt: new Date(g.priorEndAt).toISOString() };
+  });
+  return { kind: 'ready', groups, hasMore: result.hasMore,
+    overlapIdentities, overlapHasMore: result.overlapHasMore };
 }

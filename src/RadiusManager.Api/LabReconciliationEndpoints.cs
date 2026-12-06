@@ -1,4 +1,5 @@
 using Npgsql;
+using System.Text.Json;
 
 namespace RadiusManager.Api;
 
@@ -18,7 +19,7 @@ public static class LabReconciliationEndpoints
             const string sql = """
                 SELECT g.nas_ip, g.session_id, g.started_at, g.row_count,
                        g.open_rows, g.anomalous_rows, g.raw_upload, g.raw_download,
-                       g.identical_closed
+                       g.identical_closed, evidence.items
                 FROM public.app_lab_accounts l
                 LEFT JOIN LATERAL (
                     SELECT a.nasipaddress::text AS nas_ip, a.acctsessionid AS session_id,
@@ -42,6 +43,43 @@ public static class LabReconciliationEndpoints
                     ORDER BY a.acctstarttime DESC, a.nasipaddress::text COLLATE "C", a.acctsessionid COLLATE "C"
                     LIMIT 101
                 ) g ON true
+                CROSS JOIN LATERAL (
+                    WITH closed_intervals AS (
+                        SELECT a.nasipaddress,a.acctsessionid,a.acctstarttime,
+                               MAX(a.acctstoptime) AS stopped_at
+                        FROM public.radacct a
+                        WHERE a.username=l.username
+                          AND a.nasipaddress IS NOT NULL AND a.acctsessionid IS NOT NULL
+                          AND a.acctsessionid <> '' AND a.acctstarttime IS NOT NULL
+                          AND a.acctstoptime > a.acctstarttime
+                        GROUP BY a.nasipaddress,a.acctsessionid,a.acctstarttime
+                    ), ordered_intervals AS (
+                        SELECT nasipaddress,acctsessionid,acctstarttime,
+                               MAX(stopped_at) OVER (
+                                   PARTITION BY nasipaddress,acctsessionid
+                                   ORDER BY acctstarttime
+                                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                               ) AS prior_end
+                        FROM closed_intervals
+                    ), witnesses AS (
+                        SELECT DISTINCT ON (nasipaddress,acctsessionid)
+                               nasipaddress,acctsessionid,acctstarttime,prior_end
+                        FROM ordered_intervals
+                        WHERE prior_end > acctstarttime
+                        ORDER BY nasipaddress,acctsessionid,acctstarttime
+                    ), bounded AS (
+                        SELECT nasipaddress::text AS nas_ip,acctsessionid AS session_id,
+                               acctstarttime AS later_start,prior_end
+                        FROM witnesses
+                        ORDER BY acctstarttime DESC,nasipaddress::text COLLATE "C",acctsessionid COLLATE "C"
+                        LIMIT 101
+                    )
+                    SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                        'nasIp',nas_ip,'sessionId',session_id,
+                        'laterStartedAt',later_start,'priorEndAt',prior_end)
+                        ORDER BY later_start DESC,nas_ip COLLATE "C",session_id COLLATE "C"),'[]'::jsonb)::text AS items
+                    FROM bounded
+                ) evidence
                 WHERE l.username=@name
                 ORDER BY g.started_at DESC, g.nas_ip COLLATE "C", g.session_id COLLATE "C"
                 """;
@@ -51,6 +89,12 @@ public static class LabReconciliationEndpoints
             if (!await reader.ReadAsync(ct))
                 return Results.NotFound(new { error = "الكرت التجريبي غير موجود" });
 
+            // A bounded witness per identity, not all intervals. Both
+            // evidence lists use one MVCC statement; usage remains separate.
+            using var overlapDocument = JsonDocument.Parse(reader.GetString(9));
+            var overlapHasMore = overlapDocument.RootElement.GetArrayLength() > PageLimit;
+            var overlapIdentities = overlapDocument.RootElement.EnumerateArray()
+                .Take(PageLimit).Select(item => item.Clone()).ToArray();
             var groups = new List<object>();
             var hasMore = false;
             do
@@ -72,7 +116,7 @@ public static class LabReconciliationEndpoints
             } while (await reader.ReadAsync(ct));
             return Results.Ok(new
             {
-                username, groups, hasMore, limit = PageLimit,
+                username, groups, hasMore, overlapIdentities, overlapHasMore, limit = PageLimit,
                 labOnly = true,
                 reconciliationApplied = false,
                 billingVerified = false,
