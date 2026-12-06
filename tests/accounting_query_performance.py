@@ -239,6 +239,95 @@ def previous_reconciliation_query():
     """
 
 
+def reconciliation_extrema_candidate():
+    # Candidate only: the original BOOL_AND validity condition guarantees
+    # non-null values of all five fields for every valid closed snapshot.
+    query=actual_reconciliation_query()
+    pattern=r"COUNT\(DISTINCT \(a\.acctupdatetime,a\.acctstoptime,\s*a\.acctsessiontime,a\.acctinputoctets,a\.acctoutputoctets\)\)\s*=\s*1"
+    fields=("acctupdatetime","acctstoptime","acctsessiontime","acctinputoctets","acctoutputoctets")
+    equality=" AND ".join(f"MIN(a.{field}) = MAX(a.{field})" for field in fields)
+    candidate,count=re.subn(pattern,"("+equality+")",query)
+    assert count==1,"Extrema trial requires exactly one tuple-distinct aggregate"
+    # Never remove BOOL_AND: extrema alone ignore NULL values.
+    return candidate
+
+
+def trial_reconciliation_extrema(cur,params,label,expected):
+    actual=actual_reconciliation_query()
+    candidate=reconciliation_extrema_candidate()
+    reference=previous_reconciliation_query()
+    cur.execute(reference,params)
+    assert cur.fetchall()==expected,"Extrema reference mismatch"
+    cur.execute("SELECT current_setting('work_mem')")
+    original=cur.fetchone()[0]
+    for budget in (original,"64kB","256kB","1MB"):
+        cur.execute("SAVEPOINT extrema_budget")
+        try:
+            cur.execute("SELECT set_config('work_mem',%s,true)",(budget,))
+            cur.fetchone()
+            before=sample(cur,actual,params,label,"extrema-before-"+budget)
+            after=sample(cur,candidate,params,label,"extrema-candidate-"+budget)
+            repeat=sample(cur,actual,params,label,"extrema-repeat-"+budget)
+            assert before==after==repeat==expected,"Extrema parity failed: "+label
+        finally:
+            cur.execute("ROLLBACK TO SAVEPOINT extrema_budget")
+            cur.execute("RELEASE SAVEPOINT extrema_budget")
+        cur.execute("SELECT current_setting('work_mem')")
+        assert cur.fetchone()==(original,),"Extrema work_mem escaped"
+    print("PERF EXTREMA BUDGET PASS case="+label+" budgets=4 exact_projection=true restored=true",flush=True)
+
+
+def verify_reconciliation_extrema_controls(cur):
+    params={"user":"lab_000000000001"}
+    cur.execute("SAVEPOINT extrema_controls")
+    try:
+        cur.execute("""
+            INSERT INTO public.radacct(acctsessionid,acctuniqueid,username,nasipaddress,
+                acctstarttime,acctupdatetime,acctstoptime,acctsessiontime,
+                acctinputoctets,acctoutputoctets)
+            SELECT 'extrema-control-'||g,md5('extrema-control-'||g||'-'||n),
+                %(user)s,'192.0.2.254'::inet,
+                '2020-01-01 00:00:00+00'::timestamptz,
+                CASE WHEN g=7 OR (g=8 AND n=2) THEN NULL
+                     ELSE '2020-01-01 00:00:40+00'::timestamptz+
+                        CASE WHEN g=2 THEN n ELSE 0 END*interval '1 second' END,
+                CASE WHEN g=9 THEN NULL
+                     WHEN g=10 THEN '2019-12-31 23:59:59+00'::timestamptz
+                     ELSE '2020-01-01 00:01:00+00'::timestamptz+
+                        CASE WHEN g=3 THEN n ELSE 0 END*interval '1 second' END,
+                CASE WHEN g=11 THEN NULL WHEN g=12 THEN -1
+                     WHEN g=4 THEN 60+n ELSE 60 END,
+                CASE WHEN g=13 OR (g=14 AND n=2) THEN NULL
+                     WHEN g=15 THEN -1 WHEN g=5 THEN 10+n ELSE 10 END,
+                CASE WHEN g=16 OR (g=17 AND n=2) THEN NULL
+                     WHEN g=18 THEN -1 WHEN g=6 THEN 20+n ELSE 20 END
+            FROM generate_series(1,18) g CROSS JOIN generate_series(1,2) n
+        """,params)
+        assert cur.rowcount==36
+        cur.execute(actual_reconciliation_query(),params)
+        expected=cur.fetchall()
+        assert len(expected)==18
+        for row in expected:
+            g=int(row[1].rsplit("-",1)[1])
+            assert row[3]==2 and row[4]==(2 if g==9 else 0)
+            anomalies={10:2,13:2,14:1,15:2,16:2,17:1,18:2}
+            assert row[5]==anomalies.get(g,0)
+            upload={5:23,13:0,14:10,15:0}
+            download={6:43,16:0,17:20,18:0}
+            assert row[6:8]==(upload.get(g,20),download.get(g,40))
+            assert row[8] is (g==1),"Extrema independent equality oracle"
+            assert json.loads(row[9])==[]
+        trial_reconciliation_extrema(cur,params,"extrema-invalid-and-mixed",expected)
+    finally:
+        cur.execute("ROLLBACK TO SAVEPOINT extrema_controls")
+        cur.execute("RELEASE SAVEPOINT extrema_controls")
+    cur.execute("SELECT count(*) FROM public.radacct")
+    assert cur.fetchone()==(100000,)
+    cur.execute(actual_reconciliation_query(),params)
+    assert cur.fetchall()==[(None,)*9+("[]",)]
+    print("PERF EXTREMA CONTROLS PASS groups=18 nulls=true anomalies=true unequal_fields=true raw_totals=true rollback=true candidate_only=true",flush=True)
+
+
 def compare_shared_reconciliation(cur):
     baseline=previous_reconciliation_query()
     candidate=actual_reconciliation_query()
@@ -253,7 +342,13 @@ def compare_shared_reconciliation(cur):
 
     empty=[(None,)*9+("[]",)]
     for label,user in cases:
-        paired(label,user,[] if label.endswith(("foreign","missing")) else empty)
+        expected=[] if label.endswith(("foreign","missing")) else empty
+        paired(label,user,expected)
+        if user==cases[0][1]:
+            trial_reconciliation_extrema(cur,{"user":user},"extrema-heavy-clean",expected)
+        else:
+            cur.execute(reconciliation_extrema_candidate(),{"user":user})
+            assert cur.fetchall()==expected
 
     # Both pages independently span 99, 100 and 101 identities. Each
     # fixture identity has two exact-start snapshots and a later interval.
@@ -300,6 +395,7 @@ def compare_shared_reconciliation(cur):
             assert sample(cur,candidate,params,label,"shared-candidate")==expected
             assert sample(cur,baseline,params,label,"shared-repeat")==expected
             if count==101:
+                trial_reconciliation_extrema(cur,params,"extrema-boundary-101",expected)
                 # Exercise sort/materialization spill at a deliberately low,
                 # transaction-local memory budget; do not tune production.
                 cur.execute("SELECT current_setting('work_mem')")
@@ -1078,6 +1174,7 @@ def main():
                 print(f"PERF INDEX {name} bytes={size}",flush=True)
             compare_reconciliation(cur)
             compare_shared_reconciliation(cur)
+            verify_reconciliation_extrema_controls(cur)
             compare_usage_guard(cur)
             verify_closed_overlap_projection(cur)
         # Everything, including candidate indexes and data, is rolled back.
