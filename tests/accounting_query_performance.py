@@ -845,6 +845,200 @@ def compare_concurrent_usage(conn,db,ids):
     run_phase(current,previous,"materialized")
     print("PERF USAGE CONCURRENT exact writes and paired MVCC reads preserved",flush=True)
 
+def compare_concurrent_reconciliation(conn,db):
+    # Existing disposable DB already has 100k rows and both session indexes.
+    # Use independent synthetic closed sessions; never mutate a real account.
+    previous=previous_reconciliation_query()
+    current=actual_reconciliation_query()
+    heavy={"user":"lab_000000000000"}
+    other={"user":"lab_000000000001"}
+    prefix="reconcile-concurrent-"
+    nas="192.0.2.253"
+    rounds=5
+    empty=[(None,)*9+("[]",)]
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM public.radacct")
+        assert cur.fetchone()==(100000,)
+        for params in (heavy,other):
+            cur.execute(current,params)
+            assert cur.fetchall()==empty
+        cur.execute("""
+            INSERT INTO public.radacct(acctsessionid,acctuniqueid,username,nasipaddress,
+                acctstarttime,acctupdatetime,acctstoptime,acctsessiontime,
+                acctinputoctets,acctoutputoctets)
+            SELECT 'reconcile-concurrent-'||g,
+                md5(u.username||'-reconcile-concurrent-'||g||'-'||n),
+                u.username,'192.0.2.253'::inet,
+                '2020-01-01 00:00:00+00'::timestamptz+(g*100+CASE WHEN n=3 THEN 1 ELSE 0 END)*interval '1 second',
+                '2020-01-01 00:00:00+00'::timestamptz+(g*100+60)*interval '1 second',
+                '2020-01-01 00:00:00+00'::timestamptz+(g*100+60)*interval '1 second',
+                CASE WHEN n=3 THEN 59 ELSE 60 END,
+                CASE WHEN u.username=%(user)s THEN g ELSE g+1000 END,
+                CASE WHEN u.username=%(user)s THEN g*2 ELSE (g+1000)*2 END
+            FROM (VALUES (%(user)s,100),(%(other)s,1)) u(username,upper_g)
+            CROSS JOIN LATERAL generate_series(1,u.upper_g) g
+            CROSS JOIN generate_series(1,3) n
+        """,{"user":heavy["user"],"other":other["user"]})
+        assert cur.rowcount==303
+        cur.execute("ANALYZE public.radacct")
+        cur.execute(current,heavy)
+        initial=cur.fetchall()
+        cur.execute(previous,heavy)
+        assert cur.fetchall()==initial and len(initial)==100
+        witnesses=json.loads(initial[0][9])
+        assert len(witnesses)==100
+        cur.execute(current,other)
+        other_initial=cur.fetchall()
+        cur.execute(previous,other)
+        assert cur.fetchall()==other_initial and len(other_initial)==1
+        assert other_initial[0][1]==prefix+"1"
+        assert other_initial[0][3:9]==(2,0,0,2002,4004,True)
+        assert len(json.loads(other_initial[0][9]))==1
+    conn.commit()
+
+    def verify_snapshot(rows):
+        assert len(rows)==100,"Concurrent reconciliation page size"
+        for row,original,item,g in zip(rows,initial,witnesses,range(100,0,-1)):
+            assert row[0] in (nas,nas+"/32") and row[1]==prefix+str(g)
+            assert row[:6]==original[:6] and row[8] is True
+            assert row[3:6]==(2,0,0)
+            assert item["sessionId"]==row[1] and item["nasIp"]==row[0]
+            assert row[9]==original[9],"Concurrent overlap witness changed"
+            delta=row[6]-2*g
+            assert 0<=delta<=2*rounds and delta%2==0
+            assert row[7]==4*g+2*delta,"Concurrent paired counters differ"
+
+    def verify_final(increments):
+        with conn.cursor() as cur:
+            cur.execute(current,heavy)
+            rows=cur.fetchall()
+            cur.execute(previous,heavy)
+            assert rows==cur.fetchall()
+            verify_snapshot(rows)
+            assert all(row[6:8]==(2*(g+increments),4*(g+increments))
+                       for row,g in zip(rows,range(100,0,-1)))
+            cur.execute("""
+                SELECT count(*),count(*) FILTER (
+                    WHERE acctinputoctets=split_part(acctsessionid,'-',3)::int
+                        + CASE WHEN acctsessiontime=60 THEN %(increments)s ELSE 0 END
+                      AND acctoutputoctets=2*acctinputoctets)
+                FROM public.radacct WHERE username=%(user)s
+                  AND nasipaddress='192.0.2.253'::inet
+                  AND acctsessionid IN (SELECT 'reconcile-concurrent-'||g FROM generate_series(1,100) g)
+            """,{"user":heavy["user"],"increments":increments})
+            assert cur.fetchone()==(300,300),"Lost/repeated reconciliation writes"
+            cur.execute(current,other)
+            assert cur.fetchall()==other_initial,"Other registered account changed"
+            cur.execute("SELECT count(*) FROM public.radacct")
+            assert cur.fetchone()==(100303,)
+        conn.commit()
+
+    def run_phase(primary,reference,phase):
+        barrier=threading.Barrier(6,timeout=60)
+        def worker(number):
+            connection=None
+            timings=[]
+            try:
+                connection=connect(db)
+                if number>=4:
+                    connection.set_session(isolation_level="REPEATABLE READ",readonly=True)
+                with connection.cursor() as cur:
+                    for _ in range(rounds):
+                        barrier.wait()
+                        if number<4:
+                            for g in range(number*25+1,(number+1)*25+1):
+                                started=time.perf_counter()
+                                cur.execute("""
+                                    UPDATE public.radacct
+                                    SET acctinputoctets=acctinputoctets+1,
+                                        acctoutputoctets=acctoutputoctets+2
+                                    WHERE username=%(user)s AND acctsessionid=%(sid)s
+                                      AND nasipaddress='192.0.2.253'::inet AND acctsessiontime=60
+                                """,{"user":heavy["user"],"sid":prefix+str(g)})
+                                assert cur.rowcount==2
+                                connection.commit()
+                                timings.append((time.perf_counter()-started)*1000)
+                        else:
+                            for _ in range(10):
+                                started=time.perf_counter()
+                                cur.execute(primary,heavy)
+                                rows=cur.fetchall()
+                                timings.append((time.perf_counter()-started)*1000)
+                                cur.execute(reference,heavy)
+                                assert rows==cur.fetchall(),"Concurrent reconciliation snapshot mismatch"
+                                verify_snapshot(rows)
+                                connection.commit()
+                            for params,expected in ((other,other_initial),
+                                    ({"user":"lab_0000000004e1"},[]),
+                                    ({"user":"lab_ffffffffffff"},[])):
+                                cur.execute(primary,params)
+                                assert cur.fetchall()==expected,"Concurrent reconciliation scope escaped"
+                                cur.execute(reference,params)
+                                assert cur.fetchall()==expected
+                                connection.commit()
+                        barrier.wait()
+                return timings
+            except BaseException:
+                barrier.abort()
+                raise
+            finally:
+                if connection is not None:
+                    connection.close()
+        started=time.perf_counter()
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            jobs=[executor.submit(worker,n) for n in range(6)]
+            samples=[job.result() for job in jobs]
+        duration=time.perf_counter()-started
+        for kind,values in (("write",sum(samples[:4],[])),("reconciliation-read",sum(samples[4:],[]))):
+            values.sort()
+            assert len(values)==(500 if kind=="write" else 100)
+            print("PERF RECONCILIATION CONCURRENT "+json.dumps({
+                "phase":phase,"kind":kind,"operations":len(values),
+                "median_ms":round(statistics.median(values),4),
+                "p95_ms":round(values[math.ceil(len(values)*.95)-1],4),
+                "max_ms":round(values[-1],4),
+                "workload_seconds":round(duration,4),
+                "read_timing":"primary_sql_and_fetch_paired_reference_untimed"
+            },sort_keys=True),flush=True)
+        verify_final(rounds)
+        print(f"PERF RECONCILIATION CONCURRENT PASS phase={phase} write_transactions=500 updated_rows=1000 paired_reads=100 scope_controls=30 exact_projection=true",flush=True)
+
+    try:
+        verify_final(0)
+        run_phase(previous,current,"previous")
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE public.radacct
+                SET acctinputoctets=acctinputoctets-%(rounds)s,
+                    acctoutputoctets=acctoutputoctets-2*%(rounds)s
+                WHERE username=%(user)s AND nasipaddress='192.0.2.253'::inet
+                  AND acctsessionid IN (SELECT 'reconcile-concurrent-'||g FROM generate_series(1,100) g)
+                  AND acctsessiontime=60
+            """,{"user":heavy["user"],"rounds":rounds})
+            assert cur.rowcount==200
+            cur.execute("ANALYZE public.radacct")
+        conn.commit()
+        verify_final(0)
+        run_phase(current,previous,"shared")
+    finally:
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("""
+                DELETE FROM public.radacct WHERE nasipaddress='192.0.2.253'::inet
+                  AND ((username=%(user)s AND acctsessionid IN
+                        (SELECT 'reconcile-concurrent-'||g FROM generate_series(1,100) g))
+                    OR (username=%(other)s AND acctsessionid='reconcile-concurrent-1'))
+            """,{"user":heavy["user"],"other":other["user"]})
+            assert cur.rowcount==303
+            cur.execute("SELECT count(*) FROM public.radacct")
+            assert cur.fetchone()==(100000,)
+            for params in (heavy,other):
+                cur.execute(current,params)
+                assert cur.fetchall()==empty
+        conn.commit()
+    print("PERF RECONCILIATION CONCURRENT CLEANUP PASS base_rows=100000 fixture_rows_removed=303 two_phases=true",flush=True)
+
+
 def main():
     if os.environ.get("CI")!="true" or os.environ.get("RADIUS_PERF_TEST_ACK")!="isolated-ci":
         raise RuntimeError("Isolated CI acknowledgement required")
@@ -890,6 +1084,7 @@ def main():
         conn.rollback()
         print("PERF exact query results and lab isolation preserved; no production index applied")
         compare_concurrent_writes(conn,db,query)
+        compare_concurrent_reconciliation(conn,db)
     finally:
         conn.close()
 
