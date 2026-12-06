@@ -33,8 +33,14 @@ class AccountingPerformanceChecks(unittest.TestCase):
                        "after[0][:3]==raw", "100100",
                        "PERF USAGE GUARD PASS"):
             self.assertIn(marker,source)
-        self.assertLess(source.index("            compare_usage_guard(cur)"),
-                        source.index("        conn.rollback()"))
+        # Check the entry point, not a rollback in an unrelated helper.
+        main=source.split("\ndef main():",1)[1].split('\nif __name__=="__main__":',1)[0]
+        self.assertLess(main.index("            compare_usage_guard(cur)"),
+                        main.index("        conn.rollback()"))
+        self.assertLess(main.index("        conn.rollback()"),
+                        main.index("        compare_concurrent_writes(conn,db,query)"))
+        self.assertLess(main.index("        compare_concurrent_writes(conn,db,query)"),
+                        main.index("        compare_concurrent_reconciliation(conn,db)"))
 
     def test_usage_shape_trial_keeps_account_scope_and_exact_parity(self):
         source=(ROOT/"tests/accounting_query_performance.py").read_text()
